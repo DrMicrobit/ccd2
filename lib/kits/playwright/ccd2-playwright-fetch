@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+#
+# ccd2-playwright-fetch - Install, list and remove Playwright's browsers in the
+# shared volume ccd2-playwright (/ms-playwright); run by `ccd fetch playwright`
+# on the host.
+#
+# Usage: ccd2-playwright-fetch [<version>] [<playwright install arguments>...]
+#        ccd2-playwright-fetch --list
+#        ccd2-playwright-fetch --remove <version>
+#   <version>  Playwright version whose browsers to install (default: the
+#              newest stable one, npm's tag "latest"). Python's
+#              playwright==<version> uses the same browsers.
+#   arguments  passed to `playwright install` (default: chromium), e.g.
+#              --only-shell chromium for the smaller headless shell
+#   --list     the installed versions, their browser directories and sizes
+#   --remove   remove the browsers of a version that no other version uses
+#
+# The launcher starts it as the container command of a throwaway container
+# without firewall, project or agent: Playwright's download hosts sit behind
+# CDNs whose addresses change between lookups, so a firewall that allows host
+# names by their addresses cannot let these downloads through reliably. Agent
+# containers then find the browsers in the volume and need no such host.
+#
+# Playwright's own installer does the work (it knows the browser builds of
+# each version, and locks the directory against concurrent installs): the
+# package is installed from the npm registry into a temporary directory and
+# its own binary is run, not npx (which makes Playwright warn about a project
+# without dependencies). Downloads go through ccd2-with-ca, which trusts the
+# extra CA certificates the launcher mounted, if any. The system libraries are
+# in the image already (playwright install-deps at build time), so never
+# --with-deps, which needs root.
+#
+# Playwright's browser garbage collection is off (PLAYWRIGHT_SKIP_BROWSER_GC):
+# it removes every browser that no package registered in .links/ still needs,
+# and counts a package whose path is gone as needing nothing. The temporary
+# package here is gone after the install, and the packages of other containers
+# are not mounted where it runs, so it would delete other versions' browsers.
+# Instead, each install records the browser directories of its version in
+# .ccd2-versions/<version>; --remove deletes those no other record names.
+set -euo pipefail
+
+# The volume, as the image's PLAYWRIGHT_BROWSERS_PATH says (/ms-playwright)
+BROWSERS_DIR="${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
+RECORDS_DIR="$BROWSERS_DIR/.ccd2-versions"
+VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+# What npm's tag "latest" must stand for: a release, no alpha, beta or rc
+STABLE_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
+# Browser directories as Playwright names them: <name>-<revision>, with every
+# - of the name as _ (platform overrides: <name>_<platform>_special-<revision>)
+BROWSER_DIR_RE='^[a-z][a-z0-9_.]*-[0-9A-Za-z.]+$'
+
+die() {
+    echo "ccd2-playwright-fetch: $*" >&2
+    exit 1
+}
+
+check_version() {
+    if [[ ! "$1" =~ $VERSION_RE ]]; then
+        die "expected a Playwright version such as 1.58.2, got '$1'"
+    fi
+}
+
+check_volume() {
+    if [[ ! -d "$BROWSERS_DIR" || ! -w "$BROWSERS_DIR" ]]; then
+        die "$BROWSERS_DIR is not a writable directory (ccd fetch mounts the volume ccd2-playwright there)"
+    fi
+}
+
+# Print the browser directories that record $1 (a file) names, one per line
+record_dirs() {
+    local d
+    while IFS= read -r d || [[ -n "$d" ]]; do
+        if [[ "$d" =~ $BROWSER_DIR_RE ]]; then
+            printf '%s\n' "$d"
+        fi
+    done < "$1"
+}
+
+# True (0) if a record other than that of version $2 names directory $1
+named_elsewhere() {
+    local r
+    for r in "$RECORDS_DIR"/*; do
+        [[ -f "$r" && "${r##*/}" != "$2" ]] || continue
+        if record_dirs "$r" | grep -qxF "$1"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Size of $1 as du -h shows it; empty if it cannot tell
+size_of() {
+    du -sh "$1" 2> /dev/null | cut -f1 || true
+}
+
+# --list: per recorded version its directories and sizes, the directories no
+# record names, and the total
+list_versions() {
+    local r d line recorded=" " others=""
+    echo "Playwright browsers in $BROWSERS_DIR (shared by all projects):"
+    for r in "$RECORDS_DIR"/*; do
+        [[ -f "$r" ]] || continue
+        line=""
+        while IFS= read -r d; do
+            recorded="$recorded$d "
+            if [[ -d "$BROWSERS_DIR/$d" ]]; then
+                line="${line:+$line, }$d ($(size_of "$BROWSERS_DIR/$d"))"
+            else
+                line="${line:+$line, }$d (missing)"
+            fi
+        done < <(record_dirs "$r")
+        echo "  ${r##*/}: ${line:-(no browsers)}"
+    done
+    for d in "$BROWSERS_DIR"/*/; do
+        d="${d%/}"
+        d="${d##*/}"
+        if [[ "$d" =~ $BROWSER_DIR_RE && "$recorded" != *" $d "* ]]; then
+            others="${others:+$others, }$d ($(size_of "$BROWSERS_DIR/$d"))"
+        fi
+    done
+    if [[ -n "$others" ]]; then
+        echo "  not installed by ccd fetch: $others"
+    fi
+    if [[ "$recorded" == " " && -z "$others" ]]; then
+        echo "  (none)"
+    fi
+    echo "  total: $(size_of "$BROWSERS_DIR")"
+}
+
+# --remove <version>: delete its record and the directories no other record names
+remove_version() {
+    local version="$1" record d removed="" kept=""
+    check_version "$version"
+    record="$RECORDS_DIR/$version"
+    if [[ ! -f "$record" ]]; then
+        die "no browsers of Playwright $version recorded in $BROWSERS_DIR (see: ccd fetch playwright --list)"
+    fi
+    local dirs
+    dirs="$(record_dirs "$record")"
+    rm -f "$record"
+    while IFS= read -r d; do
+        [[ -n "$d" ]] || continue
+        if named_elsewhere "$d" "$version"; then
+            kept="${kept:+$kept, }$d"
+        elif [[ -e "$BROWSERS_DIR/$d" ]]; then
+            rm -rf "${BROWSERS_DIR:?}/$d"
+            removed="${removed:+$removed, }$d"
+        fi
+    done <<< "$dirs"
+    echo "Removed the browsers of Playwright $version: ${removed:-(none)}"
+    if [[ -n "$kept" ]]; then
+        echo "Kept, used by other versions: $kept"
+    fi
+}
+
+# Print the names of the browser directories Playwright's browsers.json $1
+# describes: per browser its revision and each platform override, named as
+# Playwright's readDescriptors does
+browsers_json_dirs() {
+    # shellcheck disable=SC2016  # JavaScript, not shell
+    node -e '
+const fs = require("fs");
+const browsers = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).browsers || [];
+for (const b of browsers) {
+    if (b.revision) console.log(String(b.name).replace(/-/g, "_") + "-" + b.revision);
+    for (const [platform, r] of Object.entries(b.revisionOverrides || {}))
+        console.log((b.name + "_" + platform + "_special").replace(/-/g, "_") + "-" + r);
+}
+' "$1"
+}
+
+# Print the version of the npm package in directory $1
+package_version() {
+    # shellcheck disable=SC2016  # JavaScript, not shell
+    node -e '
+const fs = require("fs");
+console.log(JSON.parse(fs.readFileSync(process.argv[1] + "/package.json", "utf8")).version);
+' "$1"
+}
+
+# Install the browsers of version $1 ("" = the newest stable one) with the
+# install arguments $2...
+install_version() {
+    local version="$1" work pkg d dirs="" tmp link
+    shift
+    if [[ -n "$version" ]]; then
+        check_version "$version"
+    fi
+    for d in "$@"; do
+        if [[ "$d" == --with-deps ]]; then
+            die "--with-deps is not needed: the image has the system libraries already"
+        fi
+    done
+    if [[ $# -eq 0 ]]; then
+        set -- chromium
+    fi
+    check_volume
+    command -v npm > /dev/null || die "npm not found (the playwright kit needs Node.js)"
+
+    work="$(mktemp -d "${TMPDIR:-/tmp}/ccd2-playwright.XXXXXX")"
+    # shellcheck disable=SC2064  # the path is fixed now
+    trap "rm -rf '$work'" EXIT
+    pkg="$work/pkg"
+
+    if [[ -n "$version" ]]; then
+        echo "Getting Playwright $version from the npm registry ..."
+    else
+        echo "Getting the newest stable Playwright from the npm registry ..."
+    fi
+    npm_config_cache="$work/cache" npm_config_update_notifier=false \
+        ccd2-with-ca npm install --prefix "$pkg" --no-save --no-audit --no-fund \
+        --loglevel=error "playwright@${version:-latest}"
+    if [[ -z "$version" ]]; then
+        version="$(package_version "$pkg/node_modules/playwright")"
+        if [[ ! "$version" =~ $STABLE_RE ]]; then
+            die "the npm registry's latest Playwright is '$version', not a stable version; name one, e.g. 1.58.2"
+        fi
+    fi
+    [[ -x "$pkg/node_modules/.bin/playwright" ]] || die "playwright@$version has no playwright command"
+
+    echo "Installing the browsers of Playwright $version into $BROWSERS_DIR (shared by all projects): $*"
+    PLAYWRIGHT_BROWSERS_PATH="$BROWSERS_DIR" PLAYWRIGHT_SKIP_BROWSER_GC=1 \
+        ccd2-with-ca "$pkg/node_modules/.bin/playwright" install "$@"
+
+    # Record what this version uses (and is there now), for --list and --remove
+    while IFS= read -r d; do
+        if [[ "$d" =~ $BROWSER_DIR_RE && -d "$BROWSERS_DIR/$d" ]]; then
+            dirs="$dirs$d"$'\n'
+        fi
+    done < <(browsers_json_dirs "$pkg/node_modules/playwright-core/browsers.json")
+    mkdir -p "$RECORDS_DIR"
+    tmp="$(mktemp "$RECORDS_DIR/.tmp.XXXXXX")"
+    printf '%s' "$dirs" > "$tmp"
+    mv -f "$tmp" "$RECORDS_DIR/$version"
+
+    # Playwright registered the temporary package, which is gone in a moment
+    for link in "$BROWSERS_DIR"/.links/*; do
+        if [[ -f "$link" ]] && grep -qF "$work" "$link"; then
+            rm -f "$link"
+        fi
+    done
+
+    echo
+    list_versions
+    echo
+    echo "Projects add the Playwright package of this version themselves, in their container, e.g."
+    echo "  pnpm add -D @playwright/test@$version     (npm: npm install -D @playwright/test@$version)"
+    echo "  uv add --dev playwright==$version"
+    echo "Then ccd2-playwright-check there says whether the browser of the project's version is here."
+}
+
+case "${1:-}" in
+    -h | --help)
+        sed -n '7,16s/^# \{0,1\}//p' "$0"
+        ;;
+    --list)
+        [[ $# -eq 1 ]] || die "--list takes no arguments"
+        check_volume
+        list_versions
+        ;;
+    --remove)
+        [[ $# -eq 2 ]] || die "usage: --remove <version>"
+        check_volume
+        remove_version "$2"
+        ;;
+    *)
+        version=""
+        if [[ $# -gt 0 && "$1" =~ ^[0-9] ]]; then
+            version="$1"
+            shift
+        fi
+        install_version "$version" "$@"
+        ;;
+esac

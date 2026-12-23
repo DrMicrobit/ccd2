@@ -1,0 +1,91 @@
+#!/bin/bash
+# ccd2-web-init [<dir>]: copies the web kit's starter into a project: rules for
+# the agent (.claude/ccd2-web.md, imported by CLAUDE.md) and a Claude Code hook
+# (.claude/settings.json, .claude/hooks/). Never overwrites a file: for one
+# that exists, it says what to merge by hand.
+set -euo pipefail
+
+readonly STARTER=/usr/local/share/ccd2/web-starter
+readonly IMPORT_LINE='@.claude/ccd2-web.md'
+
+usage() {
+    cat <<'EOF'
+Usage: ccd2-web-init [<dir>]
+
+Adds the web kit's starter to a project directory (default: the current
+one), without overwriting anything:
+  .claude/ccd2-web.md         rules for Claude: stack, pnpm, checks, container
+  CLAUDE.md                   imports them (@.claude/ccd2-web.md)
+  .claude/settings.json       hook: run `verify` before Claude finishes;
+                              TypeScript plugin
+  .claude/hooks/verify.sh     the script of the hook
+Then start claude in the project and ask for the game or app.
+EOF
+}
+
+die() {
+    printf 'ccd2-web-init: %s\n' "$1" >&2
+    exit 1
+}
+
+# $1 = file in the starter, $2 = target path relative to the project
+copy_file() {
+    local src="$STARTER/$1" rel="$2"
+    if [[ -e $rel ]]; then
+        if cmp -s "$src" "$rel"; then
+            printf '  unchanged  %s\n' "$rel"
+        else
+            printf '  kept       %s (differs; compare: diff %s %s)\n' "$rel" "$src" "$rel"
+        fi
+        return
+    fi
+    mkdir -p "$(dirname "$rel")"
+    cp "$src" "$rel"
+    if [[ -x $src ]]; then
+        chmod 0755 "$rel"
+    else
+        chmod 0644 "$rel"
+    fi
+    printf '  added      %s\n' "$rel"
+}
+
+main() {
+    local dest f
+    case "${1:-}" in
+    -h | --help)
+        usage
+        return 0
+        ;;
+    -*) die "unknown option '$1' (see --help)" ;;
+    esac
+    [[ $# -le 1 ]] || die "too many arguments (see --help)"
+    [[ -d $STARTER ]] || die "starter not found at $STARTER (image without the web kit?)"
+    dest="${1:-.}"
+    [[ -d $dest ]] || die "'$dest' is not a directory"
+    cd "$dest"
+    printf 'ccd2-web-init: %s\n' "$PWD"
+
+    copy_file claude/ccd2-web.md .claude/ccd2-web.md
+    copy_file claude/settings.json .claude/settings.json
+    for f in "$STARTER"/claude/hooks/*; do
+        copy_file "claude/hooks/${f##*/}" ".claude/hooks/${f##*/}"
+    done
+
+    if [[ ! -e CLAUDE.md ]]; then
+        printf '%s\n' "$IMPORT_LINE" >CLAUDE.md
+        printf '  added      CLAUDE.md\n'
+    elif grep -qxF "$IMPORT_LINE" CLAUDE.md; then
+        printf '  unchanged  CLAUDE.md\n'
+    else
+        printf '  kept       CLAUDE.md (add the line %s to it)\n' "$IMPORT_LINE"
+    fi
+
+    cat <<'EOF'
+
+TypeScript diagnostics after Claude's tools Edit and Write need Claude Code's
+plugin, installed once for all projects (inside claude: /plugin):
+  claude plugin install typescript-lsp@claude-plugins-official
+EOF
+}
+
+main "$@"

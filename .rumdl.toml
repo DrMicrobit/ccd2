@@ -1,0 +1,14 @@
+# rumdl, the Markdown linter: run `rumdl check .` (see docs/maintainer/development.md)
+[global]
+line_length = 100
+# Kept as they come: generic Claude skills copied in from elsewhere, and results
+# of the walkthroughs, which stay as the agent wrote them
+exclude = [".claude/skills", "docs/walkthroughs/sample-results"]
+
+[MD013]
+# Long commands and table rows stay on one line
+code-blocks = false
+tables = false
+# `rumdl check --fix .` rewraps too long lines, never inside a `code span`
+reflow = true
+reflow-break-code-spans = false

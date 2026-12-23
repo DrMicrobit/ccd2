@@ -1,0 +1,14 @@
+#!/bin/bash
+# Give node the per-project .venv volume (venv feature): podman creates the
+# named volume root-owned. Run via sudo by the start hook 50-venv-chown.sh;
+# takes no arguments, so the sudoers rule cannot be widened to other paths.
+#
+# Only /workspace/<dir>/.venv that is a real mount point (the volume ccd
+# mounts there) is changed: no symlink, no symlinked parent. node owns
+# /workspace and could otherwise point a .venv at any directory.
+set -eu
+for d in /workspace/*/.venv; do
+    if [[ -d "$d" && ! -L "$d" && "$(realpath -e -- "$d")" == "$d" ]] && mountpoint -q -- "$d"; then
+        chown -R node:node -- "$d"
+    fi
+done

@@ -1,0 +1,3086 @@
+#!/usr/bin/env bash
+#
+# ccd - Run AI agents (currently Claude Code) in a rootless podman container for
+#       a project home: <home>/ccd2.conf configures it (never mounted),
+#       <home>/<dir> (<dir> = dir= there, else the home's own name) is mounted at
+#       /workspace/<dir> (docs/adr/0009). Part of ccd2 ("ccd squared").
+#       The container setup comes from a profile in lib/profiles/<name>/: a core
+#       (upstream image + the ccd contract) plus kits (docs/adr/0010). Calls
+#       podman directly, no compose (docs/adr/0006).
+#
+# Layout: helpers, option parsing, resolution/validation, config/profiles,
+# image, run, main.
+# Functions that print a result are called as x=$(f ...); on bad input they
+# call die, which exits that subshell non-zero, and set -e then stops ccd.
+# Hence always `local x; x=$(f)`, never `local x=$(f)` (local masks the status).
+# Inside such a function (itself running in $(...)), bash clears set -e, so a
+# nested x=$(g) needs an explicit `|| exit 1`.
+#
+# Must run on bash 3.2 (macOS): no namerefs, mapfile, ${x,,}, assoc. arrays;
+# empty arrays/"$@" are expanded as ${a[@]+"${a[@]}"} / ${1+"$@"} under set -u.
+#
+# The file can be sourced (lib/tests/ccd_test.sh): main only runs when executed.
+#
+
+set -euo pipefail
+
+# The ccd2 directory: this script is its bin/ccd (bin/ is what goes on PATH).
+# Its lib/ holds what the images are built from, kept out of the top level so
+# that a new user sees only what they need there (docs/adr/0010):
+#   lib/cores/<name>/core.conf    an upstream image (from=) to apply contract/ to
+#   lib/kits/<name>/              kit.conf + Dockerfile: one reusable tool package
+#   lib/profiles/<name>/          profile.conf (core= or base=, kits=, run options)
+#                                 + an optional Dockerfile, applied last
+#   lib/contract/                 build context applied to every core's image
+# Not readonly: tests point them at fixtures.
+INSTALLED_DIR="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+readonly INSTALLED_DIR
+LIB_DIR="$INSTALLED_DIR/lib"
+PROFILES_DIR="$LIB_DIR/profiles"
+CORES_DIR="$LIB_DIR/cores"
+KITS_DIR="$LIB_DIR/kits"
+CONTRACT_DIR="$LIB_DIR/contract"
+
+# The version of a ccd2 zip, written by lib/make-dist.sh (a clone has none:
+# git describe gives it); outside the fingerprinted directories, so a new
+# version rebuilds no image (docs/maintainer/development.md, "Releases")
+readonly VERSION_FILE=lib/VERSION
+# Release tags: v<major>.<minor>.<patch>
+readonly RELEASE_TAG_GLOB='v[0-9]*.[0-9]*.[0-9]*'
+
+# Profile used when neither --profile, ccd2.conf nor profiles= of the site
+# settings names one (default_profile). The same in ccd.ps1.
+readonly DEFAULT_PROFILE=claude-minimal
+# What a kit, profile or ccd2.conf may list in features= (each adds run
+# options, see feature_args). Feature <f> needs the image label
+# ccd2.provides.<f> (check_requires), which a kit with features=<f> gets.
+readonly KNOWN_FEATURES="uv venv playwright firewall podman claude"
+# Keys allowed in lib/cores/<name>/core.conf, lib/kits/<name>/kit.conf and
+# lib/profiles/<name>/profile.conf
+readonly CORE_KEYS="description from cmd"
+readonly KIT_KEYS="description requires features env volume memory banner fetch"
+readonly PROFILE_KEYS="description core base kits cmd features requires volume env memory banner"
+# fetch= of a kit: the command `ccd fetch <kit>` runs in the image, an absolute
+# path (docs/adr/0015)
+readonly FETCH_CMD_RE='^/[A-Za-z0-9_./-]+$'
+# Image label prefix of the capabilities an image provides; ccd labels every
+# kit image with its name and features (docs/adr/0010)
+readonly PROVIDES_LABEL=ccd2.provides.
+# Config file of a project home, and the keys allowed in it
+readonly HOME_CONF=ccd2.conf
+readonly HOME_KEYS="profile dir name cmd features volume env ports mount firewall firewall-allow"
+# Longest base= chain accepted (guards against cycles)
+readonly MAX_PROFILE_DEPTH=10
+
+# UTF-8 byte order mark, which Windows editors may put at the start of a file
+readonly UTF8_BOM=$'\xef\xbb\xbf'
+
+# Site settings and site firewall profiles (git-ignored; examples to copy:
+# site.examples/<site>/), shared with ccd.ps1. Of the keys, ccd uses env=,
+# firewall=, firewall-allow=, token-env= and the first name in profiles= (the
+# default profile); proxy=, ca-host= and all of profiles= are for the scripts
+# that set up a host (lib/prepare-offline.sh, lib/macos/, lib/windows/). Not
+# readonly: tests point it at fixtures.
+SITE_DIR="$INSTALLED_DIR/site"
+readonly SITE_KEYS="env token-env proxy ca-host firewall firewall-allow profiles"
+# Firewall profiles (firewall kit): only site ones, in $SITE_DIR/firewall/
+# (examples in site.examples/<site>/firewall/). The chosen one is resolved (merged with
+# firewall-allow=, allow-gateway=yes turned into an allow= line) and mounted
+# read-only at FIREWALL_MOUNT for the kit's init-firewall.sh. A separate, empty
+# file at FIREWALL_AUTO_MOUNT makes the kit's start hook apply it before the
+# command; without it (--firewall off) the profile waits for a manual
+# `sudo init-firewall.sh`. Keep in step with ccd.ps1.
+readonly FIREWALL_KEYS="description allow allow-gateway allow-github-meta dns"
+readonly FIREWALL_MOUNT=/etc/ccd2/firewall.conf
+readonly FIREWALL_AUTO_MOUNT=/etc/ccd2/firewall-auto
+
+# --ports <start> without <end> forwards this many ports
+readonly DEFAULT_PORT_COUNT=10
+# Output (help, listings, banner) fits this many columns; text from conf files
+# is wrapped to it by wrap_text
+readonly WRAP_WIDTH=80
+
+# Extra CA certificates, e.g. of a TLS-inspecting proxy (docs/adr/0013): the
+# host file ca/extra-ca.pem in the cache root is mounted at EXTRA_CA_MOUNT; the
+# contract's entrypoint writes the bundle (system + extra) and a wgetrc to
+# /etc/ccd2/ca, which these variables point at. Keep in step with ccd.ps1.
+readonly EXTRA_CA_FILE=ca/extra-ca.pem
+readonly EXTRA_CA_MOUNT=/etc/ccd2/extra-ca.pem
+readonly EXTRA_CA_ENV="NODE_EXTRA_CA_CERTS=/etc/ccd2/extra-ca.pem SSL_CERT_FILE=/etc/ccd2/ca/bundle.pem CURL_CA_BUNDLE=/etc/ccd2/ca/bundle.pem GIT_SSL_CAINFO=/etc/ccd2/ca/bundle.pem REQUESTS_CA_BUNDLE=/etc/ccd2/ca/bundle.pem WGETRC=/etc/ccd2/ca/wgetrc"
+# Kit and profile builds get the directory of that file read-only at
+# BUILD_CA_DIR, where the contract's ccd2-with-ca reads it
+readonly BUILD_CA_DIR=/opt/ccd2/cache/ca
+# What lib/prepare-offline.sh downloaded on the host, in the cache root, and where
+# the claude kit's start hook / a kit's build looks for it, each only mounted if
+# it exists (docs/adr/0012). Keep in step with ccd.ps1.
+readonly CLAUDE_CACHE=claude-code
+readonly CLAUDE_CACHE_MOUNT=/opt/ccd2/cache/claude-code
+readonly KIT_CACHE=kits
+readonly KIT_CACHE_MOUNT=/opt/ccd2/cache/kits
+
+# The variable that holds the API token of an LLM gateway in the container, and
+# on the host unless token-env= of the site settings names another one
+readonly TOKEN_VAR=ANTHROPIC_AUTH_TOKEN
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+# Print "Error: <first arg>" and any further args as extra lines to stderr, exit 1
+die() {
+    echo "Error: $1" >&2
+    shift
+    if [[ $# -gt 0 ]]; then
+        printf '%s\n' "$@" >&2
+    fi
+    exit 1
+}
+
+# Short help (`ccd --help`): what is needed to just run things. Everything else
+# is in usage_all and in one usage_<command> per command.
+usage() {
+    cat <<EOF
+Usage: ccd [options] <project-home>        Start a container for a project
+       ccd init [options] <dir>            Create a project home
+       ccd profiles [--details]            List the profiles (container setups)
+       ccd build [options] <profile>...    Build images, start no container
+       ccd prune [--dry-run]               Remove images no profile uses
+       ccd fetch [options] <kit> [<args>]  Run a kit's download step, e.g.
+                                           Playwright's browsers
+
+Run AI agents (currently Claude Code) in a podman container. A project home
+holds ${HOME_CONF} (settings) and the project itself, e.g. myapp/${HOME_CONF} and
+myapp/myapp/.
+
+Common options:
+  --profile <name>         Profile to use; remembered for this project
+  --ports <start>[-<end>]  Forward host ports (8000 forwards 8000-$((8000 + DEFAULT_PORT_COUNT - 1)));
+                           8000:lan opens them to your network too
+  --mount <dir>[:rw]       Mount a host directory at /workspace/<dirname>,
+                           read-only unless :rw; repeatable
+  --update-claude          Update Claude Code (for all projects)
+  --rebuild                Rebuild the images from scratch
+  --verbose                Show startup details and the full build output
+
+Examples:
+  ccd init ~/projects/myapp              # Create a project home
+  ccd ~/projects/myapp                   # Start a container for it
+  ccd --ports 8000 ~/projects/myapp      # ... with ports 8000-$((8000 + DEFAULT_PORT_COUNT - 1)) forwarded
+
+Help for one command: ccd <command> --help
+All options, ${HOME_CONF} keys and environment variables: ccd --help-all
+EOF
+}
+
+usage_init() {
+    cat <<EOF
+Usage: ccd init [--profile <name>] [--dir <name>] <dir>
+
+Create a project home: <dir>/${HOME_CONF} and the project directory
+<dir>/<name of dir>/. <dir> may be missing or hold only <name of dir>/.
+
+  --profile <name>  Profile to use, saved as profile= in ${HOME_CONF}
+                    (default: the first of profiles= in site/site.conf, else
+                    ${DEFAULT_PROFILE})
+  --dir <name>      Use <dir>/<name>/ instead of <dir>/<name of dir>/ (saved as
+                    dir= in ${HOME_CONF}); <dir> may then hold other files and
+                    directories, which are not mounted
+
+Examples:
+  ccd init ~/projects/myapp               # The project is in myapp/myapp
+  ccd init --dir foo ~/projects/100_foo   # The project is in 100_foo/foo
+
+Converting an existing project directory ~/projects/myapp (keeps volume names):
+  mv ~/projects/myapp ~/projects/myapp.tmp && mkdir ~/projects/myapp
+  mv ~/projects/myapp.tmp ~/projects/myapp/myapp && ccd init ~/projects/myapp
+EOF
+}
+
+usage_profiles() {
+    cat <<EOF
+Usage: ccd profiles [--details]
+
+List the profiles (container setups) for --profile and for profile= in
+${HOME_CONF}.
+
+  --details  Also list the cores and kits, and what each profile is made of
+EOF
+}
+
+usage_build() {
+    cat <<EOF
+Usage: ccd build [--rebuild] [--verbose] (<profile>... | --all)
+
+Build the images of profiles without starting a container (no project home or
+~/.claude needed). Use it to check a new kit or profile.
+
+  --all      Every profile
+  --rebuild  Build without cache
+  --verbose  Show the full podman build output
+EOF
+}
+
+usage_fetch() {
+    cat <<EOF
+Usage: ccd fetch [--profile <name>] [--cache <dir>] [--rebuild] [--verbose]
+                 <kit> [<args>...]
+
+Run the download step of a kit (fetch= in its kit.conf) in a throwaway
+container, e.g. Playwright's browsers into the shared volume ccd2-playwright.
+The container has an open network (no firewall), but no project, no
+~/.claude, no API token and no agent; it only gets the kit's shared volumes,
+the site's and the kit's env= and the extra CA certificates. <args> go to the
+kit's command as they are.
+
+  --profile <name>  Profile whose image to use (default: as for ccd init, if it
+                    has the kit; for playwright e.g. web)
+  --cache <dir>     Root of the host caches (extra CA certificates, uv)
+  --rebuild         Rebuild the profile's images without cache first
+  --verbose         Show the image and mounts, and the full build output
+
+Examples:
+  ccd fetch --profile web playwright           # Chromium, newest stable
+  ccd fetch --profile web playwright 1.58.2    # ... of Playwright 1.58.2
+  ccd fetch --profile web playwright 1.58.2 --only-shell chromium
+  ccd fetch --profile web playwright --list    # Installed versions and sizes
+  ccd fetch --profile web playwright --remove 1.58.2   # Remove those browsers
+EOF
+}
+
+usage_prune() {
+    cat <<EOF
+Usage: ccd prune [--dry-run]
+
+Remove localhost/ccd2-* images no current profile uses (older fingerprints,
+removed profiles). Images in use by a container are kept.
+
+  --dry-run  Only list them
+EOF
+}
+
+# Full help (`ccd --help-all`), including the help of every command
+usage_all() {
+    cat <<EOF
+Usage: ccd [--profile <name>] [--rebuild] [--verbose] [--update-claude]
+           [--ports <start>[-<end>][:lan]] [--mount <dir>[:ro|:rw]]...
+           [--firewall <name>|off] [--cache <dir>] [--cache-uv <dir>]
+           [--no-key-check] <project-home>
+       ccd init | profiles | build | prune | fetch   (see the end of this text)
+
+Run AI agents (currently Claude Code) in a podman container for a project home:
+a host directory holding ${HOME_CONF} (settings, never visible in the container)
+and a directory named like the home itself (the project, e.g. myapp/myapp,
+mounted at /workspace/myapp), or as dir= in ${HOME_CONF} says.
+
+Arguments:
+  project-home  The project home (absolute or relative), or its project
+                directory. (A home named like a command, e.g. 'init', is given
+                as ./init.)
+
+Options:
+  -h, --help     Show the short help
+  --help-all     Show this help
+  --version      Show the version of ccd2 (e.g. for a bug report)
+  --profile <name>  Container profile (lib/profiles/<name>/ in the ccd2
+                 directory: a core plus kits, see 'ccd profiles').
+                 Saved as profile= in ${HOME_CONF}, so later runs use it again.
+                 Without it: ${HOME_CONF}, else the first of profiles= in
+                 site/site.conf, else ${DEFAULT_PROFILE}
+  --rebuild      Force a full rebuild of the profile's images without cache
+  --verbose      Show startup details (image, caches, shared volumes) and the
+                 full podman build output (default: one line per image, the
+                 build log is kept and its end shown only when a build fails)
+  --update-claude  Update Claude Code at container start. The install is shared
+                 by all projects (volume ccd2-claude-install), so no image
+                 rebuild is needed. Needs a profile with the claude kit.
+  --ports <start>[-<end>][:lan]  Forward host ports to the same container ports.
+                 Without <end>, forwards ${DEFAULT_PORT_COUNT} ports (e.g. 8000 -> 8000-8009).
+                 Only this computer can open them (127.0.0.1); with :lan,
+                 others on your network can too.
+  --mount <dir>[:ro|:rw]  Mount a host directory at /workspace/<dirname>,
+                 next to the project directory: read-only, or writable with
+                 :rw. Repeatable; added to mount= in ${HOME_CONF}. Refused: a
+                 <dirname> of the project directory or of another mount, and
+                 :rw of the project home or a directory containing it
+  --firewall <name>|off  Firewall profile applied at start (needs the firewall
+                 kit): site/firewall/<name>.conf (examples:
+                 site.examples/*/firewall/). off defers the project/site
+                 profile for a manual 'sudo /usr/local/bin/init-firewall.sh'.
+                 Wins over firewall= in ${HOME_CONF} and the site settings
+  --cache <dir>  Host directory for the caches shared by all projects, one
+                 subdirectory per cache: uv
+  --cache-uv <dir>  Host directory for the uv cache itself, instead of
+                 <cache>/uv
+  --no-key-check Do not check the API token against the LLM gateway before the
+                 start (also: CCD2_SKIP_KEY_CHECK=1)
+
+${HOME_CONF} keys (key=value; comments are lines starting with #; relative paths
+are relative to the home):
+  profile=python        profile to use (written by --profile)
+  features=playwright   added to the profile's features (possible:
+                        ${KNOWN_FEATURES})
+  cmd=claude            container command (default from the profile)
+  env=KEY=value         extra environment variable; repeatable
+  dir=myapp             name of the project directory in the home and of its
+                        mount /workspace/<dir> (default: home dir name)
+  name=myapp            project name for container/volume names (default:
+                        dir=, else home dir name)
+  ports=8000[-8100][:lan]  like --ports (the flag wins)
+  firewall=home         firewall profile applied at start (default: the site's);
+                        off: open network, even if the site names a profile
+  firewall-allow=host[:port]  extra target the firewall allows (port 443 if
+                        omitted); repeatable; an error without a selected
+                        firewall profile
+  mount=../shared-lib[:rw]  like --mount; repeatable (--mount adds more)
+  volume={project}-data:/data   extra named volume ({project} = ccd2-<name>);
+                        repeatable
+
+Site settings (site/site.conf in the ccd2 directory, git-ignored; examples:
+site.examples/home/, site.examples/company/, each copied whole to site/;
+shared with ccd.ps1):
+  env=KEY=value         environment variable for every container (e.g. the
+                        gateway URL); ${HOME_CONF}'s env= wins
+  firewall=<name>       default firewall profile of every project
+  firewall-allow=host[:port]  extra allowed target for every project;
+                        repeatable
+  token-env=NAME        host environment variable holding the API token
+                        (default ${TOKEN_VAR}), see below
+  ca-host=, proxy=      used by the easy install and prepare-offline only
+  profiles=<name> ...   the first is the default profile; the easy install
+                        (Windows, macOS) builds them all
+
+API token of an LLM gateway: with ANTHROPIC_BASE_URL set by env= (or with
+token-env=), ccd passes the token to the container as ${TOKEN_VAR}. It
+takes it from the host variable token-env= names, else asks for it (hidden
+input; Enter starts without one), and checks it against the gateway. An env=
+that sets ${TOKEN_VAR} or ANTHROPIC_API_KEY wins. The token is
+never stored and never on a command line.
+
+Firewall profiles (site/firewall/<name>.conf, git-ignored, key=value; examples
+in site.examples/home/firewall/ and site.examples/company/firewall/):
+  allow=<host|IPv4[/len]|[IPv6[/len]]>[:port]  allowed TCP target, port 443 if
+                        omitted; repeatable
+  allow-gateway=yes     host and port of ANTHROPIC_BASE_URL
+  allow-github-meta=yes GitHub's published ranges (ports 443 and 22)
+  dns=resolver|any      DNS only to the container's resolvers (default), or to
+                        any
+
+Environment variables:
+  CCD2_CACHE     Host directory for the caches shared by all projects (uv
+                 cache: \$CCD2_CACHE/uv). Default: ~/.cache/ccd2
+  CCD2_CACHE_UV  Host directory for the uv cache, if not in \$CCD2_CACHE/uv
+  CCD2_VERBOSE   Set to 1 (or true) for the same as --verbose
+  CCD2_SKIP_KEY_CHECK  Set to 1 for the same as --no-key-check
+
+The uv cache directory is the first of: --cache-uv, uv/ in --cache,
+CCD2_CACHE_UV, uv/ in CCD2_CACHE, ~/.cache/ccd2/uv. Empty values count as
+not set.
+
+Extra CA certificates (e.g. of a TLS-inspecting proxy): if ${EXTRA_CA_FILE}
+exists in the cache root (--cache, else CCD2_CACHE, else ~/.cache/ccd2),
+containers trust its PEM certificates besides the system ones (curl, wget, git,
+Python, uv, Node.js, ...).
+
+For networks that block downloads, lib/prepare-offline.sh in the ccd2 directory
+puts these certificates, Claude Code and files the kits download into the cache
+root (--help shows how); ccd uses what is there.
+
+Examples:
+  ccd ~/projects/myapp                          # Start a project's container
+  ccd --profile python ~/projects/myapp         # Switch to another profile
+  ccd --rebuild ~/projects/myapp                # Force full rebuild
+  ccd --update-claude ~/projects/myapp          # Update Claude Code (shared)
+  ccd --ports 8000 ~/projects/myapp             # Forward ports 8000-8009
+  ccd --ports 8000:lan ~/projects/myapp         # ... open to your network too
+  ccd --mount ~/libs/shared ~/projects/myapp    # Mount at /workspace/shared
+  ccd --firewall home ~/projects/myapp          # Start behind the home firewall
+  ccd build --all                               # Build or check every profile
+  ccd prune --dry-run                           # List images no profile uses
+
+EOF
+    usage_init
+    echo
+    usage_profiles
+    echo
+    usage_build
+    echo
+    usage_prune
+    echo
+    usage_fetch
+}
+
+# Turn a directory name into a valid image/container/volume name part ([a-z0-9_-]).
+# Names already made of those chars are kept as-is.
+# Otherwise: lowercase A-Z, replace every other char (space, dot, non-ASCII...)
+# with '-', collapse '-' runs, trim '-'/'_' at both ends; empty -> 'project'.
+# Keep this rule identical in any other ccd launcher (e.g. a PowerShell port),
+# or the same folder maps to different images/volumes.
+sanitize_name() {
+    local name="$1"
+    if [[ ! "$name" =~ ^[a-z0-9_-]+$ ]]; then
+        name=$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]' \
+            | LC_ALL=C sed -e 's/[^a-z0-9_-]/-/g' -e 's/--*/-/g' -e 's/^[-_]*//' -e 's/[-_]*$//')
+    fi
+    printf '%s\n' "${name:-project}"
+}
+
+# Print $1 without leading and trailing whitespace
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s\n' "$s"
+}
+
+# ---------------------------------------------------------------------------
+# Option parsing
+# ---------------------------------------------------------------------------
+
+# Ensure a value-taking flag is actually followed by a value
+# $1 = flag name, $2 = remaining arg count ($# at the call site), $3 = what it expects
+require_arg() {
+    if [[ "$2" -lt 2 ]]; then
+        die "$1 requires ${3:-a directory} argument"
+    fi
+}
+
+# Parse the command line into these globals (bash 3.2 has no namerefs):
+#   opt_command                       run|init|profiles|build|prune|fetch
+#   opt_rebuild, opt_verbose, opt_update_claude, opt_all, opt_dry_run  true|false
+#   opt_profile, opt_ports, opt_cache, opt_cache_uv, opt_firewall
+#                                     raw flag values, "" when not given
+#   opt_mounts                        array of --mount values, in order
+#   opt_dir                           init's --dir, "" when not given
+#   opt_project                       the <project-home> (or init <dir>) argument
+#   opt_build_profiles                `ccd build` profile names, space-separated
+#   opt_fetch_kit, opt_fetch_args     `ccd fetch` kit name and the array of its
+#                                     arguments
+# Flags must precede <project-home>; the first non-flag ends option parsing.
+parse_args() {
+    opt_command=run
+    opt_rebuild=false
+    opt_verbose=false
+    opt_update_claude=false
+    opt_profile=""
+    opt_ports=""
+    opt_mounts=()
+    opt_cache=""
+    opt_cache_uv=""
+    opt_firewall=""
+    opt_no_key_check=false
+    opt_dir=""
+    opt_project=""
+    opt_all=false
+    opt_dry_run=false
+    opt_details=false
+    opt_build_profiles=""
+    opt_fetch_kit=""
+    opt_fetch_args=()
+
+    if [[ "${1:-}" == profiles ]]; then
+        opt_command=profiles
+        shift
+        case "${1:-}" in
+            "") ;;
+            -h|--help)
+                usage_profiles
+                exit 0
+                ;;
+            --details) opt_details=true ;;
+            *) die "'ccd profiles' only takes --details, got '$1'" ;;
+        esac
+        if [[ $# -gt 1 ]]; then
+            die "'ccd profiles' takes at most --details"
+        fi
+        return 0
+    fi
+    if [[ "${1:-}" == init ]]; then
+        opt_command=init
+        shift
+        parse_init_args ${1+"$@"}
+        return 0
+    fi
+    if [[ "${1:-}" == build ]]; then
+        opt_command=build
+        shift
+        parse_build_args ${1+"$@"}
+        return 0
+    fi
+    if [[ "${1:-}" == fetch ]]; then
+        opt_command=fetch
+        shift
+        parse_fetch_args ${1+"$@"}
+        return 0
+    fi
+    if [[ "${1:-}" == prune ]]; then
+        opt_command=prune
+        shift
+        case "${1:-}" in
+            "") ;;
+            -h|--help)
+                usage_prune
+                exit 0
+                ;;
+            --dry-run) opt_dry_run=true ;;
+            *) die "'ccd prune' only takes --dry-run, got '$1'" ;;
+        esac
+        if [[ $# -gt 1 ]]; then
+            die "'ccd prune' takes at most --dry-run"
+        fi
+        return 0
+    fi
+
+    if [[ $# -eq 0 ]]; then
+        usage >&2
+        exit 1
+    fi
+
+    while [[ "${1:-}" == -* ]]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --profile)
+                require_arg "--profile" "$#" "a profile name"
+                opt_profile="$2"
+                shift 2
+                ;;
+            --rebuild)
+                opt_rebuild=true
+                shift
+                ;;
+            --verbose)
+                opt_verbose=true
+                shift
+                ;;
+            --update-claude)
+                opt_update_claude=true
+                shift
+                ;;
+            --ports)
+                require_arg "--ports" "$#" "a port"
+                opt_ports="$2"
+                shift 2
+                ;;
+            --mount)
+                require_arg "--mount" "$#"
+                opt_mounts+=("$2")
+                shift 2
+                ;;
+            --cache)
+                require_arg "--cache" "$#"
+                opt_cache="$2"
+                shift 2
+                ;;
+            --cache-uv)
+                require_arg "--cache-uv" "$#"
+                opt_cache_uv="$2"
+                shift 2
+                ;;
+            --firewall)
+                require_arg "--firewall" "$#" "a firewall profile name (or off)"
+                opt_firewall="$2"
+                shift 2
+                ;;
+            --no-key-check)
+                opt_no_key_check=true
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            --help-all)
+                usage_all
+                exit 0
+                ;;
+            --version)
+                echo "ccd2 $(ccd2_version "$INSTALLED_DIR")"
+                exit 0
+                ;;
+            *)
+                die "unknown option '$1'" "Run 'ccd --help-all' for all options."
+                ;;
+        esac
+    done
+
+    if [[ $# -eq 0 ]]; then
+        die "project-home is required" \
+            "Usage: ccd [options] <project-home>" \
+            "Run 'ccd --help' for more information."
+    elif [[ $# -gt 1 ]]; then
+        die "too many arguments" "Usage: ccd [options] <project-home>"
+    fi
+    opt_project="$1"
+}
+
+# The version of the ccd2 directory $1 (INSTALLED_DIR), without the v of the
+# tag: lib/VERSION of a zip, else git describe of a clone (-dirty with
+# uncommitted changes), else unknown
+ccd2_version() {
+    local dir="$1" v=""
+    if [[ -f "$dir/$VERSION_FILE" ]]; then
+        IFS= read -r v < "$dir/$VERSION_FILE" || true
+    elif [[ -e "$dir/.git" ]] && command -v git > /dev/null; then
+        v="$(git -C "$dir" describe --tags --match "$RELEASE_TAG_GLOB" --always --dirty 2> /dev/null || true)"
+    fi
+    v="${v#v}"
+    printf '%s\n' "${v:-unknown}"
+}
+
+# The arguments after `ccd init`: [--profile <name>] <dir> (sets the same globals)
+parse_init_args() {
+    while [[ "${1:-}" == -* ]]; do
+        case "$1" in
+            -h|--help)
+                usage_init
+                exit 0
+                ;;
+            --profile)
+                require_arg "--profile" "$#" "a profile name"
+                opt_profile="$2"
+                shift 2
+                ;;
+            --dir)
+                require_arg "--dir" "$#" "a directory name"
+                opt_dir="$2"
+                shift 2
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                die "'ccd init' only takes --profile and --dir, got '$1'"
+                ;;
+        esac
+    done
+    if [[ $# -ne 1 ]]; then
+        die "Usage: ccd init [--profile <name>] [--dir <name>] <dir>"
+    fi
+    opt_project="$1"
+}
+
+# The arguments after `ccd build`: [--rebuild] [--verbose] (<profile>... | --all)
+# (sets the same globals; names are checked later, by profile_chain)
+parse_build_args() {
+    while [[ "${1:-}" == -* ]]; do
+        case "$1" in
+            -h|--help)
+                usage_build
+                exit 0
+                ;;
+            --rebuild)
+                opt_rebuild=true
+                shift
+                ;;
+            --verbose)
+                opt_verbose=true
+                shift
+                ;;
+            --all)
+                opt_all=true
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                die "'ccd build' only takes --rebuild, --verbose and --all, got '$1'"
+                ;;
+        esac
+    done
+    if [[ "$opt_all" == true && $# -gt 0 ]]; then
+        die "'ccd build' takes profile names or --all, not both"
+    fi
+    if [[ "$opt_all" == false && $# -eq 0 ]]; then
+        die "Usage: ccd build [--rebuild] [--verbose] (<profile>... | --all)"
+    fi
+    local p
+    for p in ${1+"$@"}; do
+        require_profile "$p"
+        opt_build_profiles="${opt_build_profiles:+$opt_build_profiles }$p"
+    done
+}
+
+# The arguments after `ccd fetch`: [--profile <name>] [--cache <dir>]
+# [--rebuild] [--verbose] <kit> [<args>...] (sets the same globals). Options
+# end at the kit; what follows it goes to the kit's command as it is.
+parse_fetch_args() {
+    while [[ "${1:-}" == -* ]]; do
+        case "$1" in
+            -h|--help)
+                usage_fetch
+                exit 0
+                ;;
+            --profile)
+                require_arg "--profile" "$#" "a profile name"
+                opt_profile="$2"
+                shift 2
+                ;;
+            --cache)
+                require_arg "--cache" "$#"
+                opt_cache="$2"
+                shift 2
+                ;;
+            --rebuild)
+                opt_rebuild=true
+                shift
+                ;;
+            --verbose)
+                opt_verbose=true
+                shift
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                die "'ccd fetch' only takes --profile, --cache, --rebuild and --verbose before the kit, got '$1'"
+                ;;
+        esac
+    done
+    if [[ $# -eq 0 ]]; then
+        die "Usage: ccd fetch [options] <kit> [<args>...]" "Run 'ccd fetch --help' for more information."
+    fi
+    opt_fetch_kit="$1"
+    shift
+    opt_fetch_args=(${1+"$@"})
+}
+
+# ---------------------------------------------------------------------------
+# Resolution and validation
+# ---------------------------------------------------------------------------
+
+# Print the normalized absolute path of existing directory $1 (no "." / ".."
+# parts, no trailing "/"); fail silently otherwise. CDPATH is ignored: it
+# could send a relative path elsewhere, and makes cd print to stdout.
+abs_dir() {
+    (CDPATH='' cd -- "$1" 2>/dev/null && pwd)
+}
+
+# Print the absolute path of directory $1; die if it is not a directory
+resolve_dir() {
+    local abs
+    abs="$(abs_dir "$1")" || die "'$1' is not a directory"
+    printf '%s\n' "$abs"
+}
+
+# Split mount spec $1 (<dir>[:ro|:rw], from --mount or mount=; $2 says which)
+# into the globals mount_path and mount_mode (ro, the default, or rw). Die if
+# the path is empty or contains a ':', on which podman -v splits.
+split_mount_spec() {
+    mount_path="$1"
+    mount_mode=ro
+    case "$1" in
+        *:ro) mount_path="${1%:ro}" ;;
+        *:rw) mount_path="${1%:rw}"; mount_mode=rw ;;
+    esac
+    if [[ -z "$mount_path" ]]; then
+        die "$2: mount expects <dir>[:ro|:rw], got '$1'"
+    fi
+    if [[ "$mount_path" == *:* ]]; then
+        die "$2: mount path '$mount_path' contains ':', which podman cannot mount" \
+            "The mode goes last, as :ro or :rw."
+    fi
+}
+
+# Append a -v to run_args for each of cfg_mounts ("<path>:<ro|rw>"): directly
+# under /workspace, next to project directory $1 (docs/adr/0009), so nothing
+# is created in the project tree. $2 = project home. Sets mount_lines (one
+# banner line each). Dies on a missing directory, on a <dirname> taken by the
+# project directory or another mount, and on :rw of the project home or a
+# directory containing it: the container must not be able to change ccd2.conf.
+mount_args() {
+    local project_dir="$1" home_phys spec path mode abs abs_phys name taken
+    local mount_names=()
+    mount_lines=()
+    home_phys="$(CDPATH='' cd -- "$2" && pwd -P)" || die "'$2' is not a directory"
+    for spec in ${cfg_mounts[@]+"${cfg_mounts[@]}"}; do
+        path="${spec%:*}"
+        mode="${spec##*:}"
+        abs="$(resolve_dir "$path")"
+        if [[ "$abs" == / ]]; then
+            die "cannot mount '/': a mount needs a directory name (/workspace/<dirname>)"
+        fi
+        if [[ "$mode" == rw ]]; then
+            abs_phys="$(CDPATH='' cd -- "$abs" && pwd -P)"
+            if [[ "$home_phys" == "$abs_phys" || "$home_phys" == "$abs_phys"/* ]]; then
+                die "cannot mount '$abs' writable: it holds the project home and its $HOME_CONF" \
+                    "Mount it read-only (without :rw), or a directory below it."
+            fi
+        fi
+        name="$(basename "$abs")"
+        if [[ "$name" == "$project_dir" ]]; then
+            die "cannot mount '$abs' at /workspace/$name: that is the project directory" \
+                "Mount a directory with another name (e.g. a symlink to it)."
+        fi
+        for taken in ${mount_names[@]+"${mount_names[@]}"}; do
+            if [[ "$taken" == "$name" ]]; then
+                die "cannot mount '$abs' at /workspace/$name: another mount is there" \
+                    "Mounts need different directory names (e.g. a symlink to one of them)."
+            fi
+        done
+        mount_names+=("$name")
+        if [[ "$mode" == rw ]]; then
+            run_args+=(-v "$abs:/workspace/$name")
+            mount_lines+=("$abs (at /workspace/$name, writable)")
+        else
+            run_args+=(-v "$abs:/workspace/$name:ro")
+            mount_lines+=("$abs (at /workspace/$name, read-only)")
+        fi
+    done
+}
+
+# Die if the name of home directory $1 contains a ':': it is part of the
+# mount's host path, which podman -v splits on it
+check_home_name() {
+    local name
+    name="$(basename "$1")"
+    if [[ "$name" == *:* ]]; then
+        die "project home name '$name' contains ':', which podman cannot mount" \
+            "Rename the home."
+    fi
+}
+
+# Die unless $1 (from --dir or dir=, $2 says which) is usable as the name of a
+# project directory: one path component podman can mount, which survives being
+# written to and read from ccd2.conf
+check_dir_name() {
+    case "$1" in
+        ""|.|..|*/*|*:*|*$'\n'*|[[:space:]]*|*[[:space:]]|"$HOME_CONF")
+            die "$2: '$1' is not usable as the name of the project directory" \
+                "It must be a plain directory name: no '/' or ':', not '.', '..' or '$HOME_CONF'," \
+                "no whitespace at the start or end."
+            ;;
+    esac
+}
+
+# Print the name of the project directory of home $1: dir= in its ccd2.conf,
+# else the home's own name (myapp/myapp). It is used literally on the host and
+# at /workspace/<name> in the container (docs/adr/0009).
+project_dir_name() {
+    local lines name=""
+    check_home_name "$1"
+    if [[ -f "$1/$HOME_CONF" ]]; then
+        lines="$(conf_read "$1/$HOME_CONF" "$HOME_KEYS")" || exit 1
+        name="$(conf_value "$lines" dir)"
+    fi
+    if [[ -n "$name" ]]; then
+        check_dir_name "$name" "$1/$HOME_CONF: dir"
+    else
+        name="$(basename "$1")"
+    fi
+    printf '%s\n' "$name"
+}
+
+# Print the absolute project home for argument $1: a directory holding
+# ccd2.conf, or the project directory of one (see project_dir_name). Anything
+# else dies: a plain project directory would mount its own config into the
+# container.
+resolve_home() {
+    local abs parent dir parent_dir=""
+    abs="$(resolve_dir "$1")" || exit 1
+    if [[ ! -f "$abs/$HOME_CONF" ]]; then
+        parent="$(dirname "$abs")"
+        if [[ -f "$parent/$HOME_CONF" ]]; then
+            parent_dir="$(project_dir_name "$parent")" || exit 1
+        fi
+        if [[ -n "$parent_dir" && "$(basename "$abs")" == "$parent_dir" ]]; then
+            abs="$parent"
+        else
+            die "'$1' is not a ccd project home (no $HOME_CONF)" \
+                "New project: run 'ccd init <dir>', then put the project into <dir>/<name of dir>" \
+                "Existing project directory: run 'ccd init --help' for how to convert it"
+        fi
+    fi
+    dir="$(project_dir_name "$abs")" || exit 1
+    if [[ ! -d "$abs/$dir" ]]; then
+        die "project home '$abs' has no $dir/ directory" \
+            "Create it:  mkdir '$abs/$dir'" \
+            "Or, if the project is in another subdirectory, set dir= in $abs/$HOME_CONF to its name."
+    fi
+    printf '%s\n' "$abs"
+}
+
+# Print path $1 from a config file in directory $2 as an absolute path:
+# "~" / "~/..." are relative to $HOME, other relative paths to $2
+expand_path() {
+    case "$1" in
+        \~) printf '%s\n' "$HOME" ;;
+        \~/*) printf '%s\n' "$HOME/${1#\~/}" ;;
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s\n' "$2/$1" ;;
+    esac
+}
+
+# Print the default root of all caches, or nothing without $HOME (docs/adr/0011)
+default_cache_root() {
+    if [[ -n "${HOME:-}" ]]; then
+        printf '%s\n' "${HOME%/}/.cache/ccd2"
+    fi
+}
+
+# Print the absolute host directory of cache $1 (e.g. uv, also the name of the
+# feature that needs it), creating it if needed (docs/adr/0011).
+# The rest are pairs, the first set one wins: its own directory and the root of
+# all caches, which holds it as <root>/$1 ("" = not set; own wins over root).
+# Pairs: $2 $3 = --cache-<name> --cache, $4 $5 = CCD2_CACHE_<NAME> CCD2_CACHE.
+# None set -> default_cache_root, with a notice on stderr when it creates the
+# directory; without a default -> die
+resolve_cache() {
+    local kind="$1" path="" abs root notice=false
+    shift
+    while [[ -z "$path" && $# -ge 2 ]]; do
+        if [[ -n "$1" ]]; then
+            path="$1"
+        elif [[ -n "$2" ]]; then
+            path="${2%/}/$kind"
+        fi
+        shift 2
+    done
+    if [[ -z "$path" ]]; then
+        root="$(default_cache_root)"
+        if [[ -n "$root" ]]; then
+            path="$root/$kind"
+            [[ -d "$path" ]] || notice=true
+        fi
+    fi
+    if [[ -z "$path" ]]; then
+        die "$kind cache directory is required (the profile has the $kind feature)" \
+            "Set CCD2_CACHE (the $kind cache is \$CCD2_CACHE/$kind) or use --cache <dir>;" \
+            "for a $kind cache elsewhere: CCD2_CACHE_$(printf '%s' "$kind" | LC_ALL=C tr '[:lower:]' '[:upper:]') or --cache-$kind <dir>"
+    fi
+    # Create first, then resolve: works for relative paths with missing parents
+    mkdir -p "$path" || die "cannot create $kind cache directory '$path'"
+    abs="$(abs_dir "$path")" || die "cannot access $kind cache directory '$path'"
+    if [[ "$notice" == true ]]; then
+        echo "Created cache directory $abs (shared by all projects, can grow to many GB)." >&2
+        echo "To put it elsewhere, set CCD2_CACHE now; on size and backups see \"Caches\" in docs/guide.md." >&2
+    fi
+    printf '%s\n' "$abs"
+}
+
+# Print the host path $1 in the cache root ($2 = --cache, else $3 = CCD2_CACHE,
+# else default_cache_root), nothing without a root. Never creates anything.
+cache_path() {
+    local root="${2:-${3:-}}"
+    if [[ -z "$root" ]]; then
+        root="$(default_cache_root)"
+    fi
+    if [[ -n "$root" ]]; then
+        printf '%s\n' "${root%/}/$1"
+    fi
+}
+
+# Print the absolute path of directory $1 in the cache root ($2, $3: as for
+# cache_path), nothing if there is none
+cache_dir_if_there() {
+    local dir
+    dir="$(cache_path "$1" "${2:-}" "${3:-}")"
+    if [[ -n "$dir" && -d "$dir" ]]; then
+        abs_dir "$dir" || die "cannot access '$dir'"
+    fi
+}
+
+# Print the absolute host path of the extra CA certificates (EXTRA_CA_FILE in
+# the cache root: $1 = --cache, else $2 = CCD2_CACHE, else default_cache_root),
+# or nothing if there is none. Never creates anything. Die if the file holds no
+# PEM certificate: the containers would trust nothing extra, silently
+# (docs/adr/0013).
+extra_ca_file() {
+    local file dir
+    file="$(cache_path "$EXTRA_CA_FILE" "${1:-}" "${2:-}")"
+    [[ -n "$file" ]] || return 0
+    [[ -f "$file" ]] || return 0
+    if ! grep -q -e '-----BEGIN CERTIFICATE-----' "$file"; then
+        die "no PEM certificate in '$file'" \
+            "It must hold the extra CA certificates in PEM format (Base-64, -----BEGIN CERTIFICATE-----)," \
+            "or be removed (see \"Extra CA certificates\" in docs/guide.md)."
+    fi
+    dir="$(abs_dir "$(dirname "$file")")" || die "cannot access '$(dirname "$file")'"
+    printf '%s\n' "$dir/$(basename "$file")"
+}
+
+# Append the podman run options for extra CA file $1 ("" = none) to run_args
+extra_ca_args() {
+    local v
+    [[ -n "$1" ]] || return 0
+    run_args+=(-v "$1:${EXTRA_CA_MOUNT}:ro")
+    for v in $EXTRA_CA_ENV; do
+        run_args+=(-e "$v")
+    done
+}
+
+# Print the port range "<start>-<end>" for a --ports spec: <start> forwards
+# DEFAULT_PORT_COUNT ports, <start>-<end> exactly that range; die if invalid.
+# A :lan at the end (open to the network, see port_args) is kept.
+parse_ports() {
+    local spec="$1" start end lan
+    if [[ "$spec" =~ ^([0-9]+)(-([0-9]+))?(:lan)?$ ]]; then
+        lan="${BASH_REMATCH[4]:-}"
+        start=$((10#${BASH_REMATCH[1]}))
+        end=$((10#${BASH_REMATCH[3]:-$((start + DEFAULT_PORT_COUNT - 1))}))
+    else
+        die "--ports expects <start>[-<end>][:lan], got '$spec'"
+    fi
+    if (( start < 1 || end > 65535 || start > end )); then
+        die "invalid port range ${start}-${end} (need 1 <= start <= end <= 65535)"
+    fi
+    printf '%s\n' "${start}-${end}${lan}"
+}
+
+# Add the -p option for the ports $1 (from parse_ports) to run_args. podman
+# listens on all network interfaces unless told otherwise, so others on the
+# network could open servers in the container: only with :lan.
+port_args() {
+    local range="${1%:lan}"
+    if [[ "$1" == *:lan ]]; then
+        run_args+=(-p "${range}:${range}")
+    else
+        run_args+=(-p "127.0.0.1:${range}:${range}")
+    fi
+}
+
+# $1 = true streams the output of a podman machine start (--verbose).
+require_podman() {
+    if ! command -v podman >/dev/null 2>&1; then
+        die "podman not found in PATH (ccd needs rootless podman >= 4.3)" \
+            "Linux: install the package 'podman' of your distribution" \
+            "macOS, Windows: install podman (https://podman.io), then run:" \
+            "  podman machine init && podman machine start"
+    fi
+    if [[ "$(uname -s)" == Darwin ]] && ! podman info >/dev/null 2>&1; then
+        start_podman_machine "${1:-false}"
+    fi
+}
+
+# macOS, podman not reachable: start the default podman machine if it exists
+# and is stopped, else die. Never stops or restarts a running machine: that
+# would end the containers of every other ccd session. ($1 = verbose)
+start_podman_machine() {
+    local verbose="$1" info name state out="" start rc=0
+    info="$(podman machine inspect --format '{{.Name}} {{.State}}' 2>/dev/null)" || info=""
+    info="$(printf '%s\n' "$info" | head -n 1)"
+    name="${info% *}"
+    state="${info##* }"
+    if [[ -z "$info" || "$info" != *" "* ]]; then
+        die "podman is not reachable and there is no podman machine" \
+            "Create and start one:" "  podman machine init && podman machine start"
+    fi
+    local restart_hint="Try: podman machine stop $name; podman machine start $name"
+    if [[ "$state" == running ]]; then
+        die "podman is not reachable, although the podman machine '$name' runs" \
+            "(e.g. after the VPN was switched or the Mac slept; a restart ends all its containers)" \
+            "$restart_hint"
+    fi
+    if [[ "$verbose" == true ]]; then
+        echo "Starting podman machine $name"
+        podman machine start "$name" || true
+    else
+        printf 'Starting podman machine %s ... ' "$name"
+        start=$SECONDS
+        out="$(podman machine start "$name" 2>&1)" || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            echo "done ($(format_duration $((SECONDS - start))))"
+        else
+            echo "failed"
+        fi
+    fi
+    # Checked again even if the start failed: another ccd may have started it
+    if podman info >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ -n "$out" ]]; then
+        printf '%s\n' "$out" | tail -n 5 >&2
+    fi
+    die "podman is not reachable after starting the podman machine '$name'" "$restart_hint"
+}
+
+# Claude config must exist: podman (unlike docker) refuses missing bind sources.
+require_claude_config() {
+    if [[ ! -d "$HOME/.claude" ]]; then
+        die "'$HOME/.claude' not found (Claude Code keeps its settings and login there)" \
+            "Run 'claude' on the host once, or create it and log in inside the container:" \
+            "  mkdir -p ~/.claude"
+    fi
+}
+
+# Host user name for the /home/<user>/.claude compat symlink (lib/kits/claude/Dockerfile).
+host_user_name() {
+    printf '%s\n' "${USER:-$(id -un 2>/dev/null || true)}"
+}
+
+# ---------------------------------------------------------------------------
+# Config files and profiles
+#
+# profile.conf / ccd2.conf: "key=value" lines; blank lines and lines starting
+# with "#" are ignored, whitespace around key and value is trimmed, values are
+# taken literally (paths: see expand_path). Scalar keys (cmd, dir, name, ports)
+# are overridden by later layers, list keys (features, requires, volume, env,
+# mount, kits, banner) are appended; of memory, the highest wins. Layers, in build step order: the root
+# profile's core.conf, then per profile of the base= chain (root first) its
+# kits' kit.conf and its profile.conf, then the project home's ccd2.conf.
+# ---------------------------------------------------------------------------
+
+# Print config file $1 as normalized "key=value" lines.
+# $2 = space-separated allowed keys; any other key or a line without "=" dies.
+# A UTF-8 byte order mark (Windows editors) is dropped, as by ccd.ps1.
+conf_read() {
+    local file="$1" allowed=" $2 " line key n=0
+    if [[ ! -f "$file" ]]; then
+        die "config file '$file' not found"
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        if [[ $n -eq 1 ]]; then
+            line="${line#"$UTF8_BOM"}"
+        fi
+        line="$(trim "$line")"
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+        if [[ "$line" != *=* ]]; then
+            die "$file:$n: expected key=value, got '$line'"
+        fi
+        key="$(trim "${line%%=*}")"
+        if [[ "$allowed" != *" $key "* ]]; then
+            if [[ "$key" == cache || "$key" == cache-* ]]; then
+                die "$file:$n: unknown key '$key'" \
+                    "Caches belong to the machine, not to a project: set CCD2_CACHE or CCD2_CACHE_<NAME>," \
+                    "or use --cache <dir> or --cache-<name> <dir> (see: ccd --help-all)."
+            fi
+            die "$file:$n: unknown key '$key'" "Allowed keys: $2"
+        fi
+        printf '%s=%s\n' "$key" "$(trim "${line#*=}")"
+    done < "$file"
+}
+
+# Print the last value of key $2 in normalized config lines $1 ("" if absent)
+conf_value() {
+    local line value=""
+    while IFS= read -r line; do
+        if [[ "${line%%=*}" == "$2" ]]; then
+            value="${line#*=}"
+        fi
+    done <<< "$1"
+    printf '%s\n' "$value"
+}
+
+# Print all values of list key $2 in normalized config lines $1, space-separated
+conf_list() {
+    local line values=""
+    while IFS= read -r line; do
+        if [[ "${line%%=*}" == "$2" ]]; then
+            values="${values:+$values }${line#*=}"
+        fi
+    done <<< "$1"
+    printf '%s\n' "$values"
+}
+
+# Reset the merged configuration globals (filled by apply_conf):
+#   cfg_cmd          container command (whitespace-split at run time)
+#   cfg_features     space-separated feature list
+#   cfg_requires     space-separated capabilities from requires=
+#   cfg_volumes      array of "<volume>:<path>" ({project} not yet replaced)
+#   cfg_envs         array of "KEY=value"
+#   cfg_name, cfg_ports  ccd2.conf values ("" = not set)
+#   cfg_mounts       array of "<path>:<ro|rw>" from mount= (path not yet checked)
+#   cfg_memory_mib   highest memory= in MiB ("" = none), checked by check_memory
+#   cfg_memory_origin  the config file it comes from
+#   cfg_banners      array of "<label>: <text>" lines for print_banner
+reset_conf() {
+    cfg_cmd=""
+    cfg_memory_mib=""
+    cfg_memory_origin=""
+    cfg_features=""
+    cfg_requires=""
+    cfg_volumes=()
+    cfg_envs=()
+    cfg_name=""
+    cfg_ports=""
+    cfg_mounts=()
+    cfg_banners=()
+}
+
+# Merge normalized config lines $1 (from conf_read) into the cfg_* globals.
+# $2 = where they come from, for error messages; $3 = directory relative
+# paths are relative to. Keys only read elsewhere (description, core, base,
+# kits, from, profile, dir) are skipped.
+apply_conf() {
+    local origin="$2" base_dir="${3:-}" line key value f mib
+    local volume_re='^[A-Za-z0-9{][A-Za-z0-9_.{}-]*:/.*$'
+    local env_re='^[A-Za-z_][A-Za-z0-9_]*='
+    local banner_re='^[^:]{1,17}: +[^ ]'
+    while IFS= read -r line; do
+        if [[ -z "$line" ]]; then
+            continue
+        fi
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "$key" in
+            cmd)
+                cfg_cmd="$value"
+                ;;
+            features)
+                for f in $value; do
+                    if [[ " $KNOWN_FEATURES " != *" $f "* ]]; then
+                        die "$origin: unknown feature '$f'" "Known features: $KNOWN_FEATURES"
+                    fi
+                    if ! has_feature "$f"; then
+                        cfg_features="${cfg_features:+$cfg_features }$f"
+                    fi
+                done
+                ;;
+            requires)
+                for f in $value; do
+                    if [[ ! "$f" =~ ^[a-z0-9_-]+$ ]]; then
+                        die "$origin: requires expects capability names ([a-z0-9_-]), got '$f'"
+                    fi
+                    if [[ " $cfg_requires " != *" $f "* ]]; then
+                        cfg_requires="${cfg_requires:+$cfg_requires }$f"
+                    fi
+                done
+                ;;
+            volume)
+                if [[ ! "$value" =~ $volume_re ]]; then
+                    die "$origin: volume expects <volume-name>:/<container-path>, got '$value'"
+                fi
+                cfg_volumes+=("$value")
+                ;;
+            env)
+                if [[ ! "$value" =~ $env_re ]]; then
+                    die "$origin: env expects KEY=value, got '$value'"
+                fi
+                cfg_envs+=("$value")
+                ;;
+            memory)
+                if [[ ! "$value" =~ ^([1-9][0-9]{0,6})([gm])$ ]]; then
+                    die "$origin: memory expects <n>g or <n>m (e.g. 4g), got '$value'"
+                fi
+                mib="${BASH_REMATCH[1]}"
+                if [[ "${BASH_REMATCH[2]}" == g ]]; then
+                    mib=$((mib * 1024))
+                fi
+                if (( mib > ${cfg_memory_mib:-0} )); then
+                    cfg_memory_mib="$mib"
+                    cfg_memory_origin="$origin"
+                fi
+                ;;
+            banner)
+                # The label fits the banner's 17-column label field
+                if [[ ! "$value" =~ $banner_re ]]; then
+                    die "$origin: banner expects <label>: <text> (label at most 17 characters), got '$value'"
+                fi
+                cfg_banners+=("$value")
+                ;;
+            name)
+                cfg_name="$value"
+                ;;
+            ports)
+                cfg_ports="$value"
+                ;;
+            mount)
+                split_mount_spec "$value" "$origin"
+                cfg_mounts+=("$(expand_path "$mount_path" "$base_dir"):$mount_mode")
+                ;;
+            fetch)
+                # Only checked here: `ccd fetch` reads it from the kit's own kit.conf
+                if [[ ! "$value" =~ $FETCH_CMD_RE ]]; then
+                    die "$origin: fetch expects the absolute path of a command in the image, got '$value'"
+                fi
+                ;;
+        esac
+    done <<< "$1"
+}
+
+# True (0) if the merged config has feature $1
+has_feature() {
+    [[ " $cfg_features " == *" $1 "* ]]
+}
+
+# Print the directory holding the entries of kind $1 (core|kit|profile)
+kind_dir() {
+    case "$1" in
+        core) printf '%s\n' "$CORES_DIR" ;;
+        kit) printf '%s\n' "$KITS_DIR" ;;
+        *) printf '%s\n' "$PROFILES_DIR" ;;
+    esac
+}
+
+# Print the names of all entries of kind $1 (core|kit|profile): the
+# directories <kind dir>/<name>/ holding <kind>.conf, one per line
+list_names() {
+    local base dir
+    base="$(kind_dir "$1")"
+    for dir in "$base"/*/; do
+        if [[ -f "${dir}$1.conf" ]]; then
+            basename "$dir"
+        fi
+    done
+}
+
+list_profile_names() {
+    list_names profile
+}
+
+# Die unless $2 names an entry of kind $1 (core|kit|profile)
+require_named() {
+    if [[ ! "$2" =~ ^[a-z0-9_-]+$ || ! -f "$(kind_dir "$1")/$2/$1.conf" ]]; then
+        die "unknown $1 '$2'" "Available ${1}s: $(list_names "$1" | tr '\n' ' ')"
+    fi
+}
+
+# Die unless $1 names a profile (a lib/profiles/<name>/ directory with profile.conf)
+require_profile() {
+    require_named profile "$1"
+}
+
+# Print the normalized config lines of entry $2 of kind $1 (core.conf,
+# kit.conf or profile.conf, each with its own allowed keys)
+conf_of() {
+    local keys
+    case "$1" in
+        core) keys="$CORE_KEYS" ;;
+        kit) keys="$KIT_KEYS" ;;
+        *) keys="$PROFILE_KEYS" ;;
+    esac
+    conf_read "$(kind_dir "$1")/$2/$1.conf" "$keys"
+}
+
+# Die unless core $1 with normalized core.conf lines $2 names a fully
+# qualified, pinned upstream image (from=) and has no Dockerfile: a core is
+# only an alias for that image, ccd applies contract/ to it (docs/adr/0010)
+validate_core() {
+    local name="$1" from
+    from="$(conf_value "$2" from)"
+    if [[ -z "$from" ]]; then
+        die "core '$name' has no from=" "Example: from=docker.io/library/debian:trixie-slim"
+    fi
+    if [[ -e "$CORES_DIR/$name/Dockerfile" ]]; then
+        die "core '$name' has a Dockerfile" \
+            "A core is only an alias for its from= image; put build steps into a kit (lib/kits/<name>/)"
+    fi
+    # Fully qualified (podman refuses or prompts for short names) and pinned
+    local image_re='^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64}|:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64})$'
+    if [[ ! "$from" =~ $image_re ]]; then
+        die "core '$name': from= expects a fully qualified image with tag or digest, got '$from'" \
+            "Example: from=docker.io/library/debian:trixie-slim"
+    fi
+}
+
+# Die unless profile $1 with normalized profile.conf lines $2 starts at a core
+# (core=) or builds on another profile (base=), not both, and every kit it
+# lists exists and has a Dockerfile
+validate_profile() {
+    local name="$1" base core lines k
+    base="$(conf_value "$2" base)"
+    core="$(conf_value "$2" core)"
+    if [[ -n "$core" && -n "$base" ]]; then
+        die "profile '$name': core= and base= exclude each other" \
+            "core= starts the profile at a core, base= builds on another profile (its core and kits)"
+    fi
+    if [[ -z "$core" && -z "$base" ]]; then
+        die "profile '$name' has neither core= nor base=" \
+            "A profile starts at a core (core=<name>, see lib/cores/) or builds on another profile (base=<name>)"
+    fi
+    if [[ -n "$core" ]]; then
+        require_named core "$core"
+        lines="$(conf_of core "$core")" || exit 1
+        validate_core "$core" "$lines"
+    fi
+    for k in $(conf_list "$2" kits); do
+        require_named kit "$k"
+        if [[ ! -f "$KITS_DIR/$k/Dockerfile" ]]; then
+            die "kit '$k' has no Dockerfile" "A kit is lib/kits/$k/kit.conf plus a Dockerfile (FROM \${CCD2_BASE_IMAGE})"
+        fi
+    done
+}
+
+# Print the base= chain of profile $1, root first, space-separated. Every
+# profile in it is validated (validate_profile), so the root has core=.
+profile_chain() {
+    local name="$1" chain="" depth=0 lines
+    while [[ -n "$name" ]]; do
+        depth=$((depth + 1))
+        if (( depth > MAX_PROFILE_DEPTH )); then
+            die "profile '$1': base= chain longer than $MAX_PROFILE_DEPTH (a cycle?)"
+        fi
+        require_profile "$name"
+        lines="$(conf_of profile "$name")" || exit 1
+        validate_profile "$name" "$lines"
+        chain="$name${chain:+ $chain}"
+        name="$(conf_value "$lines" base)"
+    done
+    printf '%s\n' "$chain"
+}
+
+# Expand profile chain $1 (root first, validated by profile_chain) into its
+# build steps, in order (docs/adr/0010): the root's core, then per profile its
+# kits and its own Dockerfile. Sets the parallel arrays (bash 3.2: no namerefs)
+#   step_kinds   core | kit | profile
+#   step_names   name of the core, kit or profile
+#   step_kits    the kits up to and including this step, space-separated
+# Dies when a kit is listed twice or requires a capability that no kit before
+# it provides (a kit provides its own name and its features=).
+expand_steps() {
+    local p lines kit_lines core k cap kits="" provided=" "
+    step_kinds=()
+    step_names=()
+    step_kits=()
+    for p in $1; do
+        lines="$(conf_of profile "$p")" || exit 1
+        core="$(conf_value "$lines" core)"
+        if [[ -n "$core" ]]; then
+            step_kinds+=(core)
+            step_names+=("$core")
+            step_kits+=("")
+        fi
+        for k in $(conf_list "$lines" kits); do
+            if [[ " $kits " == *" $k "* ]]; then
+                die "profile '$p': kit '$k' is already in the chain ($kits)" \
+                    "Profiles only append kits, and each kit is listed once per chain."
+            fi
+            kit_lines="$(conf_of kit "$k")" || exit 1
+            for cap in $(conf_list "$kit_lines" requires); do
+                if [[ "$provided" != *" $cap "* ]]; then
+                    die "kit '$k' requires '$cap', which no kit before it provides (profile '$p')" \
+                        "List a kit that provides '$cap' before '$k' (a kit provides its name and its features=)."
+                fi
+            done
+            kits="${kits:+$kits }$k"
+            provided="$provided$k $(conf_list "$kit_lines" features) "
+            step_kinds+=(kit)
+            step_names+=("$k")
+            step_kits+=("$kits")
+        done
+        if [[ -f "$PROFILES_DIR/$p/Dockerfile" ]]; then
+            step_kinds+=(profile)
+            step_names+=("$p")
+            step_kits+=("$kits")
+        fi
+    done
+}
+
+# Merge the configuration of profile chain $1 (root first) into the cfg_*
+# globals, in step order: the root's core.conf, then per profile its kits'
+# kit.conf and its own profile.conf
+load_profile_chain() {
+    local p lines core k sub
+    for p in $1; do
+        lines="$(conf_of profile "$p")" || exit 1
+        core="$(conf_value "$lines" core)"
+        if [[ -n "$core" ]]; then
+            sub="$(conf_of core "$core")" || exit 1
+            apply_conf "$sub" "$CORES_DIR/$core/core.conf"
+        fi
+        for k in $(conf_list "$lines" kits); do
+            sub="$(conf_of kit "$k")" || exit 1
+            apply_conf "$sub" "$KITS_DIR/$k/kit.conf"
+        done
+        apply_conf "$lines" "$PROFILES_DIR/$p/profile.conf"
+    done
+}
+
+# Print what profile $1 is made of: its core, its kits in order and the
+# profiles whose own Dockerfile is applied
+profile_stack() {
+    local chain i core="" kits="" own=""
+    chain="$(profile_chain "$1")" || exit 1
+    expand_steps "$chain"
+    for ((i = 0; i < ${#step_kinds[@]}; i++)); do
+        case "${step_kinds[$i]}" in
+            core) core="${step_names[$i]}" ;;
+            kit) kits="${kits:+$kits }${step_names[$i]}" ;;
+            profile) own="${own:+$own }${step_names[$i]}" ;;
+        esac
+    done
+    printf '%s, kits: %s%s\n' "$core" "${kits:-(none)}" "${own:+, Dockerfile: $own}"
+}
+
+# Print the command profile $1 starts, for people: without the directory of the
+# program (/bin/zsh -> zsh)
+profile_cmd() {
+    local chain program args
+    chain="$(profile_chain "$1")" || exit 1
+    expand_steps "$chain"
+    reset_conf
+    load_profile_chain "$chain"
+    read -r program args <<< "${cfg_cmd:-/bin/bash}"
+    printf '%s\n' "${program##*/}${args:+ $args}"
+}
+
+# Print the prefix $2 followed by the words of $3, wrapped at WRAP_WIDTH columns;
+# lines after the first are indented by $1 spaces. A word longer than a line is
+# not split. Used for text from conf files, which can't be wrapped by hand.
+wrap_text() {
+    local pad line="$2" first=true word words=()
+    pad="$(printf '%*s' "$1" '')"
+    read -r -a words <<< "$3" || true
+    for word in ${words[@]+"${words[@]}"}; do
+        if [[ "$first" == true ]]; then
+            line="$line$word"
+            first=false
+        elif (( ${#line} + 1 + ${#word} > WRAP_WIDTH )); then
+            printf '%s\n' "$line"
+            line="$pad$word"
+        else
+            line="$line $word"
+        fi
+    done
+    printf '%s\n' "$line"
+}
+
+# Print a listing entry: name $1 in a 21-column field (as '  %-18s '), then the
+# text $2 wrapped below it
+print_entry() {
+    wrap_text 21 "$(printf '  %-18s ' "$1")" "$2"
+}
+
+# Print the error output $1 of an invalid profile as one line
+invalid_note() {
+    local note="invalid: ${1#Error: }"
+    printf '%s\n' "${note%%$'\n'*}"
+}
+
+# Print the first line of profile $1 in a listing: name, description $2 and
+# whether it is the default, $3
+print_profile_line() {
+    local marker=""
+    if [[ "$1" == "$3" ]]; then
+        marker=" (default)"
+    fi
+    print_entry "$1" "${2:-(no description)}$marker"
+}
+
+# `ccd profiles`: print the profiles, what they are for and what they start
+print_profiles() {
+    local name lines start default
+    # The listing must also work with a wrong name in the site settings
+    default="$(default_profile 2>/dev/null)" || default=""
+    echo "Profiles (--profile or profile= in ${HOME_CONF}):"
+    while IFS= read -r name; do
+        lines="$(conf_of profile "$name")" || exit 1
+        print_profile_line "$name" "$(conf_value "$lines" description)" "$default"
+        if start="$(profile_cmd "$name" 2>&1)"; then
+            start="starts: $start"
+        else
+            start="$(invalid_note "$start")"
+        fi
+        print_entry "" "$start"
+    done < <(list_profile_names)
+    echo
+    echo "More (cores, kits, what profiles are made of): ccd profiles --details"
+}
+
+# `ccd profiles --details`: print the cores, the kits and the profiles with their
+# descriptions; for a profile also what it builds on and is made of
+print_profile_details() {
+    local name lines desc base stack features requires memory notes default
+    default="$(default_profile 2>/dev/null)" || default=""
+    echo "Cores (an upstream image plus the ccd contract; core= in a profile):"
+    while IFS= read -r name; do
+        lines="$(conf_of core "$name")" || exit 1
+        print_entry "$name" "$(conf_value "$lines" description)"
+        print_entry "" "from: $(conf_value "$lines" from)"
+    done < <(list_names core)
+    echo
+    echo "Kits (kits= in a profile, built in the order the profile lists them):"
+    while IFS= read -r name; do
+        lines="$(conf_of kit "$name")" || exit 1
+        desc="$(conf_value "$lines" description)"
+        print_entry "$name" "${desc:-(no description)}"
+        features="$(conf_list "$lines" features)"
+        requires="$(conf_list "$lines" requires)"
+        memory="$(conf_value "$lines" memory)"
+        notes="${features:+, features: $features}${requires:+, requires: $requires}${memory:+, memory: $memory}"
+        if [[ -n "$notes" ]]; then
+            print_entry "" "${notes#, }"
+        fi
+    done < <(list_names kit)
+    echo
+    echo "Profiles (--profile or profile= in ${HOME_CONF}):"
+    while IFS= read -r name; do
+        lines="$(conf_of profile "$name")" || exit 1
+        base="$(conf_value "$lines" base)"
+        print_profile_line "$name" "$(conf_value "$lines" description)" "$default"
+        if [[ -n "$base" ]]; then
+            print_entry "" "based on: $base"
+        fi
+        memory="$(conf_value "$lines" memory)"
+        if [[ -n "$memory" ]]; then
+            print_entry "" "memory: $memory"
+        fi
+        if ! stack="$(profile_stack "$name" 2>&1)"; then
+            stack="$(invalid_note "$stack")"
+        fi
+        print_entry "" "$stack"
+    done < <(list_profile_names)
+}
+
+# Make config file $1 select profile $2: replace the first profile= line, or
+# append one. Other lines stay as they are, except for a UTF-8 byte order
+# mark, which is dropped (as by ccd.ps1); the file is rewritten in place
+# (cat >), so its permissions and any symlink survive.
+set_conf_profile() {
+    local file="$1" profile="$2" line done=false first=true tmp
+    tmp="$(mktemp "${TMPDIR:-/tmp}/ccd2-conf.XXXXXX")" || die "cannot create a temporary file"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$first" == true ]]; then
+            line="${line#"$UTF8_BOM"}"
+            first=false
+        fi
+        if [[ "$done" == false && "$line" =~ ^[[:space:]]*profile[[:space:]]*= ]]; then
+            printf 'profile=%s\n' "$profile"
+            done=true
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "$file" > "$tmp"
+    if [[ "$done" == false ]]; then
+        printf 'profile=%s\n' "$profile" >> "$tmp"
+    fi
+    cat "$tmp" > "$file" || { rm -f "$tmp"; die "cannot update '$file'"; }
+    rm -f "$tmp"
+}
+
+# `ccd init`: make $1 a project home using profile $2, with project directory
+# $3 (--dir; "" or not given: named like $1). $1 may be missing or hold only
+# that directory (an existing project moved there beforehand); with --dir it may
+# hold anything (docs/adr/0009).
+init_home() {
+    local dir="$1" profile="$2" opt_name="${3:-}" abs entry name
+    local dir_line="#dir=foo" existed=false
+    require_profile "$profile"
+    check_home_name "$dir"
+    if [[ -n "$opt_name" ]]; then
+        # Shell completion appends a "/"
+        if [[ "$opt_name" == ?*/ ]]; then
+            opt_name="${opt_name%/}"
+        fi
+        check_dir_name "$opt_name" "--dir"
+        dir_line="dir=${opt_name}"
+    fi
+    mkdir -p "$dir" || die "cannot create '$dir'"
+    abs="$(resolve_dir "$dir")"
+    check_home_name "$abs"
+    name="${opt_name:-$(basename "$abs")}"
+    if [[ -e "$abs/$HOME_CONF" ]]; then
+        die "'$abs' already is a ccd project home ($HOME_CONF exists)"
+    fi
+    # Without --dir, other entries may mean that $abs is itself the project
+    if [[ -z "$opt_name" ]]; then
+        for entry in "$abs"/* "$abs"/.*; do
+            case "$(basename "$entry")" in
+                .|..) continue ;;
+            esac
+            if [[ "$(basename "$entry")" == "$name" ]]; then
+                continue
+            fi
+            # An unmatched glob stays literal: only existing entries count
+            if [[ -e "$entry" || -L "$entry" ]]; then
+                die "'$abs' holds more than $name/, so it may itself be a project" \
+                    "If the project is (or will be) in a subdirectory, name it; other entries are then fine:" \
+                    "  ccd init --dir <name of subdirectory> <home>" \
+                    "To convert an existing project directory, move it to <home>/<name of home> first" \
+                    "(see 'ccd init --help')."
+            fi
+        done
+    fi
+    if [[ -d "$abs/$name" ]]; then
+        existed=true
+    fi
+    mkdir -p "$abs/$name" || die "cannot create '$abs/$name'"
+    cat > "$abs/$HOME_CONF" <<EOF
+# ccd project home settings; 'ccd --help-all' lists all keys.
+# This directory is never mounted, only ${name}/ is (at /workspace/${name}).
+# Comments must be on lines of their own.
+
+# --- Tools and agent ---
+# Profile: the tools in the container ('ccd profiles' lists them)
+profile=${profile}
+# Features added to the profile's
+#features=playwright
+# Container command instead of the profile's
+#cmd=claude
+# Extra environment variable, repeatable
+#env=KEY=value
+
+# --- Names ---
+# Project directory and its mount (default: this directory's name)
+${dir_line}
+# Project name for container/volume names (default: the project directory's name)
+#name=myapp
+
+# --- Network ---
+# Forward host ports (like --ports); 8000:lan opens them to your network too
+#ports=8000
+# Firewall profile applied at start (like --firewall; default: the site's);
+# off: open network, even if the site settings name a profile
+#firewall=home
+# Extra address the firewall allows (port 443 if omitted), repeatable; needs a
+# firewall profile, from here or the site settings
+#firewall-allow=pypi.org
+
+# --- Files and data ---
+# Host dir at /workspace/<dirname>, read-only (:rw: writable), repeatable (like --mount)
+#mount=../shared-lib
+# Extra named volume ({project} = ccd2-<name>), repeatable
+#volume={project}-data:/data
+EOF
+    echo "Created project home $abs (profile ${profile})."
+    if [[ "$existed" == true ]]; then
+        echo "Using the existing project directory $abs/$name, run: ccd $dir"
+    else
+        echo "Put the project into $abs/$name, then run: ccd $dir"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Image
+# ---------------------------------------------------------------------------
+
+# Image name of profile $1: the alias tag of its last step's image, for
+# people (ccd itself runs the fingerprinted step image)
+profile_image() {
+    printf 'localhost/ccd2-profile-%s:latest\n' "$1"
+}
+
+# Image of build step $1 (core|kit|profile) named $2 with fingerprint $3. The
+# fingerprint is chained, so the tag identifies the whole chain up to the step.
+step_image() {
+    printf 'localhost/ccd2-%s-%s:%s\n' "$1" "$2" "$3"
+}
+
+# Fingerprint of build step $1 (core|kit|profile) named $2: every file (name
+# and content, dotfiles such as .DS_Store skipped) of its directory, for a
+# core first of contract/, chained with the previous step's fingerprint $3, so
+# a changed step rebuilds every step after it.
+# cksum is POSIX, so it behaves the same on Linux and macOS; ccd.ps1 ports it.
+step_hash() {
+    local dirs=() dir f
+    if [[ "$1" == core ]]; then
+        dirs+=("$CONTRACT_DIR")
+    fi
+    dirs+=("$(kind_dir "$1")/$2")
+    {
+        printf 'parent=%s\n' "$3"
+        printf 'step=%s\n' "$1"
+        for dir in "${dirs[@]}"; do
+            printf 'dir=%s\n' "$(basename "$dir")"
+            find "$dir" -type f ! -name '.*' | LC_ALL=C sort | while IFS= read -r f; do
+                printf 'file=%s\n' "${f#"$dir"/}"
+                cat "$f"
+            done
+        done
+    } | cksum | cut -d' ' -f1
+}
+
+# Die if a file of build step $1 (core|kit|profile) named $2, i.e. a file
+# step_hash reads, holds a CR (Windows line ending): it breaks shell scripts in
+# the image, and ccd.ps1 refuses it, so both launchers build the same tags.
+check_no_cr() {
+    local dirs=() dir f
+    if [[ "$1" == core ]]; then
+        dirs+=("$CONTRACT_DIR")
+    fi
+    dirs+=("$(kind_dir "$1")/$2")
+    for dir in "${dirs[@]}"; do
+        while IFS= read -r f; do
+            if LC_ALL=C grep -q -F $'\r' "$f"; then
+                die "'$f' has Windows line endings (CR)" \
+                    "Files of cores, kits, profiles and contract/ must have LF line endings: CR breaks" \
+                    "shell scripts in the image and changes the image tags. Convert the file to LF" \
+                    "(or remove it, e.g. a Thumbs.db), or take the ccd2 files from a copy without CRLF."
+            fi
+        done < <(find "$dir" -type f ! -name '.*' | LC_ALL=C sort)
+    done
+}
+
+# True (0) unless step image $1 (step_image) exists: its tag is the fingerprint.
+# The label ccd2.src-hash is no check: podman's layer cache ignores the value of
+# a build arg in LABEL, so an image built from cache can carry an older one.
+needs_rebuild() {
+    ! podman image exists "$1" 2>/dev/null
+}
+
+# Print $1 seconds as "45s" / "1m 12s"
+format_duration() {
+    if [[ "$1" -ge 60 ]]; then
+        echo "$(($1 / 60))m $(($1 % 60))s"
+    else
+        echo "$1s"
+    fi
+}
+
+# Build the image of step $1 (core|kit|profile) named $2, labelled with
+# fingerprint $3; $4 = true for a no-cache build; $5 = previous step's image
+# (FROM ${CCD2_BASE_IMAGE}), "" for a core: that builds contract/ FROM its from=
+# image (CCD2_FROM). Only cores get TZ (later steps inherit it), only kits with
+# the claude feature get HOST_USER (podman warns about args a build doesn't use).
+# A kit gets the labels ccd2.provides.<kit>, ccd2.provides.<feature> for each of
+# its features= and ccd2.kits=$6 (the kits up to and including it). Kits and
+# profiles get the extra CA certificates (extra_ca_file) mounted at BUILD_CA_DIR,
+# a kit its files in the cache, if there are any, at KIT_CACHE_MOUNT/<kit>.
+# $7 = true streams the podman output; otherwise it goes to a log file and only
+# one line is printed; on failure the log is kept and its end shown.
+build_image() {
+    local kind="$1" name="$2" hash="$3" no_cache="$4" base_image="$5" kits="$6" verbose="${7:-false}"
+    local image context lines f log start ca kit_cache
+    image="$(step_image "$kind" "$name" "$hash")"
+    local build_args=(-t "$image")
+    if [[ "$no_cache" == true ]]; then
+        build_args+=(--no-cache)
+    fi
+    if [[ "$kind" == core ]]; then
+        lines="$(conf_of core "$name")" || exit 1
+        build_args+=(--build-arg "CCD2_FROM=$(conf_value "$lines" from)" \
+            --build-arg "TZ=${TZ:-Europe/Berlin}")
+        context="$CONTRACT_DIR"
+    else
+        build_args+=(--build-arg "CCD2_BASE_IMAGE=$base_image")
+        context="$(kind_dir "$kind")/$name"
+        # Extra CA certificates for the downloads of the build (ccd2-with-ca);
+        # mounted, so they are in no layer and not in the fingerprint
+        ca="$(extra_ca_file "${opt_cache:-}" "${CCD2_CACHE:-}")" || exit 1
+        if [[ -n "$ca" ]]; then
+            build_args+=(-v "$(dirname "$ca"):${BUILD_CA_DIR}:ro")
+        fi
+    fi
+    if [[ "$kind" == kit ]]; then
+        lines="$(conf_of kit "$name")" || exit 1
+        build_args+=(--label "${PROVIDES_LABEL}${name}=1")
+        for f in $(conf_list "$lines" features); do
+            build_args+=(--label "${PROVIDES_LABEL}${f}=1")
+            if [[ "$f" == claude ]]; then
+                build_args+=(--build-arg "HOST_USER=$(host_user_name)")
+            fi
+        done
+        build_args+=(--label "ccd2.kits=$kits")
+        # Not in the fingerprint: the kit checks the files against its own list
+        kit_cache="$(cache_dir_if_there "$KIT_CACHE/$name" "${opt_cache:-}" "${CCD2_CACHE:-}")" || exit 1
+        if [[ -n "$kit_cache" ]]; then
+            build_args+=(-v "$kit_cache:$KIT_CACHE_MOUNT/$name:ro")
+        fi
+    fi
+    build_args+=(--build-arg "CCD2_SRC_HASH=$hash" "$context")
+    if [[ "$verbose" == true ]]; then
+        podman build "${build_args[@]}"
+        return
+    fi
+    log="$(mktemp "${TMPDIR:-/tmp}/ccd2-build-${kind}-${name}.XXXXXX")" || die "cannot create a temporary file"
+    printf 'Building image %s ... ' "$image"
+    start=$SECONDS
+    if podman build "${build_args[@]}" >"$log" 2>&1; then
+        echo "done ($(format_duration $((SECONDS - start))))"
+        rm -f "$log"
+    else
+        echo "failed"
+        tail -n 40 "$log" >&2
+        die "image build for $kind '$name' failed" "Full log: $log" \
+            "Rerun with --verbose to see all output."
+    fi
+}
+
+# Fingerprints and images of the steps set by expand_steps. Sets the arrays
+#   step_hashes, step_images   per step: fingerprint, image reference
+# and run_image, the image of the last step.
+step_images_of() {
+    local i hash="" image=""
+    step_hashes=()
+    step_images=()
+    for ((i = 0; i < ${#step_kinds[@]}; i++)); do
+        check_no_cr "${step_kinds[$i]}" "${step_names[$i]}"
+        hash="$(step_hash "${step_kinds[$i]}" "${step_names[$i]}" "$hash")" || exit 1
+        image="$(step_image "${step_kinds[$i]}" "${step_names[$i]}" "$hash")"
+        step_hashes+=("$hash")
+        step_images+=("$image")
+    done
+    run_image="$image"
+}
+
+# Work out which steps (expand_steps) to build: those whose image is missing
+# (a changed step has a new tag), all with $1 = true (--rebuild). Images already
+# built in this ccd run (built_images, e.g. by `ccd build --all`) are never
+# built again.
+# Sets step_hashes, step_images and run_image (step_images_of, which dies on
+# a step file with CR) and
+#   build_steps                indices of the steps to build, in order
+plan_builds() {
+    local i
+    step_images_of
+    build_steps=()
+    for ((i = 0; i < ${#step_kinds[@]}; i++)); do
+        if [[ " ${built_images:-} " == *" ${step_images[$i]} "* ]]; then
+            continue
+        fi
+        if [[ "$1" == true ]] || needs_rebuild "${step_images[$i]}"; then
+            build_steps+=("$i")
+        fi
+    done
+}
+
+# Build step $1 (an index from plan_builds); $2 = no-cache, $3 = verbose
+build_step() {
+    local i="$1" base=""
+    if (( i > 0 )); then
+        base="${step_images[$((i - 1))]}"
+    fi
+    build_image "${step_kinds[$i]}" "${step_names[$i]}" "${step_hashes[$i]}" "$2" "$base" \
+        "${step_kits[$i]}" "$3"
+    built_images="${built_images:+$built_images }${step_images[$i]}"
+}
+
+# Build the planned steps (plan_builds), check the result keeps the contract
+# and tag it as the alias image of profile $1. $2 = no-cache, $3 = verbose.
+build_planned() {
+    local i
+    for i in ${build_steps[@]+"${build_steps[@]}"}; do
+        build_step "$i" "$2" "$3"
+    done
+    check_contract "$run_image"
+    podman tag "$run_image" "$(profile_image "$1")" || die "cannot tag '$run_image' as $(profile_image "$1")"
+    prepare_image "$run_image" "$3"
+}
+
+# Let podman prepare image $1 for the user mapping of run_container. Rootless
+# podman cannot map the file owners of an image on the fly: the first container
+# of an image with --userns=keep-id copies its layers with shifted owners
+# (minutes for a large image, without any output) and keeps the copy for later
+# containers. ccd does this right after building, visibly, with a container
+# that only runs /bin/true (no start hooks). Only images built in this ccd run
+# (built_images), each once (prepared_images); images that came another way
+# (podman load) are prepared by their first start. $2 = true streams podman's
+# output. A failure only warns: the start then shows podman's error.
+prepare_image() {
+    local image="$1" verbose="${2:-false}" out start
+    if [[ " ${built_images:-} " != *" $image "* || " ${prepared_images:-} " == *" $image "* ]]; then
+        return 0
+    fi
+    prepared_images="${prepared_images:+$prepared_images }$image"
+    local args=(run --rm --userns='keep-id:uid=1000,gid=1000' --security-opt label=disable
+        --entrypoint /bin/true "$image")
+    if [[ "$verbose" == true ]]; then
+        echo "Preparing image $image for your user (once per image, can take minutes)"
+        podman "${args[@]}" || echo "Warning: preparing image $image failed" >&2
+        return 0
+    fi
+    printf 'Preparing image %s for your user (once per image, can take minutes) ... ' "$image"
+    start=$SECONDS
+    if out="$(podman "${args[@]}" 2>&1)"; then
+        echo "done ($(format_duration $((SECONDS - start))))"
+    else
+        echo "failed"
+        printf '%s\n' "$out" | tail -n 5 >&2
+        echo "Warning: preparing image $image failed; the first start may take minutes" >&2
+    fi
+}
+
+# Die unless image $1 keeps the contract (docs/adr/0010): user node and working
+# dir /workspace, as every Dockerfile in the chain must leave them
+check_contract() {
+    local got
+    got="$(podman image inspect --format '{{.Config.User}}|{{.Config.WorkingDir}}' "$1")" \
+        || die "cannot inspect image '$1'"
+    if [[ "$got" != "node|/workspace" ]]; then
+        die "image '$1' breaks the ccd contract: user|working dir is '$got', expected 'node|/workspace'" \
+            "Every kit and profile Dockerfile must end with USER node and WORKDIR /workspace."
+    fi
+}
+
+# `ccd build`: build the images of profiles $3... without running a container
+# (no project home or ~/.claude needed). $1 = no-cache, $2 = verbose. All
+# profiles are validated before the first build.
+build_profiles() {
+    local no_cache="$1" verbose="$2" p chain
+    shift 2
+    for p in "$@"; do
+        chain="$(profile_chain "$p")"
+        expand_steps "$chain"
+    done
+    require_podman "$verbose"
+    for p in "$@"; do
+        chain="$(profile_chain "$p")"
+        expand_steps "$chain"
+        plan_builds "$no_cache"
+        build_planned "$p" "$no_cache" "$verbose"
+        echo "Profile $p: $(profile_image "$p") ($run_image)"
+    done
+}
+
+# `ccd prune`: remove every localhost/ccd2-* image that is no step image or
+# alias of a current profile (older fingerprints, renamed or removed
+# profiles). Images podman cannot remove (e.g. in use) are kept and reported.
+# $1 = true only lists them. All profiles must be valid: an invalid one would
+# lose its images.
+prune_images() {
+    local dry_run="$1" p chain keep=" " images img n=0
+    for p in $(list_profile_names); do
+        chain="$(profile_chain "$p")"
+        expand_steps "$chain"
+        step_images_of
+        keep="$keep${step_images[*]} $(profile_image "$p") "
+    done
+    require_podman
+    images="$(podman images --format '{{.Repository}}:{{.Tag}}')" || die "cannot list images"
+    while IFS= read -r img; do
+        if [[ "$img" != localhost/ccd2-* || "$keep" == *" $img "* ]]; then
+            continue
+        fi
+        n=$((n + 1))
+        if [[ "$dry_run" == true ]]; then
+            echo "Would remove $img"
+        elif podman rmi "$img" >/dev/null 2>&1; then
+            echo "Removed $img"
+        else
+            echo "Kept $img (podman rmi failed; in use by a container?)"
+        fi
+    done <<< "$images"
+    if [[ $n -eq 0 ]]; then
+        echo "No unused ccd images."
+    elif [[ "$dry_run" != true ]]; then
+        echo "Untagged layers left behind are removed by: podman image prune"
+    fi
+}
+
+# Print the label names of image $1, space-separated; die if it cannot be inspected
+image_label_names() {
+    # shellcheck disable=SC2016  # a Go template, not a shell expansion
+    podman image inspect --format '{{ range $k, $v := .Config.Labels }}{{ $k }} {{ end }}' "$1" \
+        || die "cannot inspect image '$1'"
+}
+
+# Die unless image $1 (of profile $2) provides every capability the merged
+# config needs: each feature <f> and each requires= entry <c> needs a label
+# ccd2.provides.<f> / ccd2.provides.<c> (docs/adr/0010). Lists all missing ones;
+# nothing needed -> no inspect.
+check_requires() {
+    local image="$1" profile="$2" labels cap missing=()
+    if [[ -z "$cfg_features$cfg_requires" ]]; then
+        return 0
+    fi
+    labels=" $(image_label_names "$image") " || exit 1
+    for cap in $cfg_features; do
+        if [[ "$labels" != *" ${PROVIDES_LABEL}${cap} "* ]]; then
+            missing+=("feature '$cap' needs label ${PROVIDES_LABEL}${cap}")
+        fi
+    done
+    for cap in $cfg_requires; do
+        if [[ "$labels" != *" ${PROVIDES_LABEL}${cap} "* ]]; then
+            missing+=("requires=$cap needs label ${PROVIDES_LABEL}${cap}")
+        fi
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        die "the image of profile '$profile' ($image) lacks what the configuration needs:" \
+            "${missing[@]/#/  }" \
+            "Use a profile whose image provides it, or drop the feature from ${HOME_CONF}."
+    fi
+}
+
+# Print MiB $1 as GiB with one decimal, e.g. "3.8 GiB"
+format_gib() {
+    local tenths=$(( $1 * 10 / 1024 ))
+    printf '%d.%d GiB\n' $((tenths / 10)) $((tenths % 10))
+}
+
+# True (0) if podman runs in a podman machine (a VM): macOS. On Linux,
+# containers get the host's memory.
+uses_podman_machine() {
+    [[ "$(uname -s)" == Darwin ]]
+}
+
+# Warn (never die) when podman has less memory than memory= of the profile
+# chain asks for ($1 = profile). MemTotal is the VM's memory in a podman
+# machine, else the host's. 10% slack: a VM given 4096 MiB reports a bit less.
+# A profile cannot size the machine itself: it is shared by all containers
+# and can only be resized while stopped. Nothing asked -> podman isn't called.
+check_memory() {
+    local total have_mib
+    if [[ -z "$cfg_memory_mib" ]]; then
+        return 0
+    fi
+    total="$(podman info --format '{{.Host.MemTotal}}' 2>/dev/null)" || return 0
+    if [[ ! "$total" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+    have_mib=$((total / 1048576))
+    if (( have_mib * 10 >= cfg_memory_mib * 9 )); then
+        return 0
+    fi
+    echo "Warning: profile '$1' wants $(format_gib "$cfg_memory_mib") of memory (memory= in $cfg_memory_origin), podman has $(format_gib "$have_mib")." >&2
+    if uses_podman_machine; then
+        echo "To resize the podman machine (this stops all running containers):" >&2
+        echo "  podman machine stop && podman machine set --memory $cfg_memory_mib && podman machine start" >&2
+    else
+        echo "The host has less memory than that: expect slow runs or processes killed for lack of memory." >&2
+    fi
+}
+
+# Die on Windows shells (Git Bash, MSYS2, Cygwin): there ccd.ps1 is the
+# launcher (docs/adr/0012). ccd would mount the Windows ~/.claude and
+# ~/.gitconfig, and the shell rewrites container paths given to podman.
+check_platform() {
+    case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*)
+            die "ccd runs on Linux and macOS, not in Git Bash, MSYS2 or Cygwin." \
+                "On Windows use ccd.ps1 (bin\\ccd.cmd) from PowerShell, see docs/windows.md."
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Site settings and firewall profiles (firewall kit, docs/adr/0014)
+# ---------------------------------------------------------------------------
+
+# Print the site settings ($SITE_DIR/site.conf) as normalized config lines,
+# nothing if there are none
+read_site() {
+    if [[ -f "$SITE_DIR/site.conf" ]]; then
+        conf_read "$SITE_DIR/site.conf" "$SITE_KEYS"
+    fi
+}
+
+# Print the profile used when neither --profile nor ccd2.conf names one: the
+# first in profiles= of the site settings, else DEFAULT_PROFILE
+default_profile() {
+    local lines profile
+    lines="$(read_site)" || exit 1
+    profile="$(conf_list "$lines" profiles)"
+    profile="${profile%% *}"
+    if [[ -n "$profile" ]] && ! (require_profile "$profile") 2>/dev/null; then
+        die "$SITE_DIR/site.conf: profiles=: unknown profile '$profile'" "See: ccd profiles"
+    fi
+    printf '%s\n' "${profile:-$DEFAULT_PROFILE}"
+}
+
+# Print the value of variable $1 in the NAME=value arguments after it, the last
+# one wins ("" if absent)
+env_value() {
+    local name="$1" line value=""
+    shift
+    for line in ${1+"$@"}; do
+        if [[ "${line%%=*}" == "$name" ]]; then
+            value="${line#*=}"
+        fi
+    done
+    printf '%s\n' "$value"
+}
+
+# Get the API token of the LLM gateway $1 (ANTHROPIC_BASE_URL, "" = none) from
+# the host variable $2 (token-env=, "" = TOKEN_VAR), else from a hidden prompt;
+# rest = the merged env= lines. Sets api_token, "" = pass none: no gateway and no
+# token-env= (a variable that just happens to be set stays on the host), env=
+# has a token or key already, or none was given. Mirrors ccd.ps1.
+get_api_token() {
+    local base_url="$1" name="$2"
+    shift 2
+    api_token=""
+    if [[ -z "$base_url$name" ]]; then
+        return 0
+    fi
+    name="${name:-$TOKEN_VAR}"
+    if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        die "$SITE_DIR/site.conf: token-env expects a variable name, got '$name'"
+    fi
+    if [[ -n "$(env_value "$TOKEN_VAR" ${1+"$@"})$(env_value ANTHROPIC_API_KEY ${1+"$@"})" ]]; then
+        return 0
+    fi
+    api_token="${!name:-}"
+    if [[ -z "$api_token" && -n "$base_url" ]]; then
+        if [[ ! -t 0 ]]; then
+            echo "Warning: no API token for $base_url: $name is not set, and there is no terminal to ask for it." >&2
+            return 0
+        fi
+        printf 'API token for %s (input hidden, Enter = none; set %s to skip this): ' "$base_url" "$name" >&2
+        IFS= read -r -s api_token || true
+        echo >&2
+    fi
+    # It goes into a quoted string of curl's config (check_api_token)
+    if [[ "$api_token" == *[[:space:][:cntrl:]\"\\]* ]]; then
+        die "the API token contains spaces, quotes, backslashes or control characters" \
+            "Check it for typos, or for what was copied along with it."
+    fi
+}
+
+# Fast check of the API token $2 against the gateway $1: Claude Code itself
+# retries a rejected token for minutes. Only 401/403 stop the start; no answer
+# (network, proxy, TLS) only warns. The token goes to curl on stdin, never on
+# the command line, where other users of the host could read it.
+check_api_token() {
+    local url="${1%/}/v1/models" status
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "Note: curl not found, API token not checked." >&2
+        return 0
+    fi
+    status="$(printf 'header = "Authorization: Bearer %s"\n' "$2" \
+        | curl -sS -m 15 --connect-timeout 8 -o /dev/null -w '%{http_code}' --config - \
+            -H 'anthropic-version: 2023-06-01' "$url" 2>/dev/null)" || true
+    case "$status" in
+        401 | 403)
+            die "the gateway rejected the API token (HTTP $status)" \
+                "Create a new token, or check it for typos." \
+                "(Claude Code would otherwise retry for minutes without telling you.)" \
+                "Skip this check with --no-key-check."
+            ;;
+        [1-9][0-9][0-9]) ;;
+        *) echo "Warning: could not check the API token at $url (no HTTP answer). Starting anyway." >&2 ;;
+    esac
+}
+
+# Print the names of the firewall profiles (*.conf) in directory $1, one per line
+firewall_names() {
+    local f
+    for f in "$1"/*.conf; do
+        if [[ -f "$f" ]]; then
+            basename "$f" .conf
+        fi
+    done
+}
+
+# Print the file of firewall profile $1 ($2 = where the name comes from): there
+# are only site profiles
+firewall_file() {
+    local name="$1" origin="$2" site
+    if [[ ! "$name" =~ ^[a-z0-9_-]+$ ]]; then
+        die "$origin: firewall expects a profile name ([a-z0-9_-]) or off, got '$name'"
+    fi
+    site="$SITE_DIR/firewall/$name.conf"
+    if [[ ! -f "$site" ]]; then
+        die "$origin: unknown firewall profile '$name'" \
+            "Known: $( { firewall_names "$SITE_DIR/firewall"; echo off; } | tr '\n' ' ')" \
+            "Site profiles go into $SITE_DIR/firewall/<name>.conf (examples: site.examples/home/firewall/, site.examples/company/firewall/)."
+    fi
+    printf '%s\n' "$site"
+}
+
+# Die unless $1 is an allow= / firewall-allow= value ($2 = where it comes
+# from), as init-firewall.sh checks it again:
+# <host|IPv4[/len]|IPv6[/len]>[:port], IPv6 in brackets when a port follows
+check_firewall_allow() {
+    local value="$1" origin="$2" target="$1" port=443
+    local bracket_re='^\[([^]]+)\](:([0-9]+))?$' port_re='^[^:]+:([0-9]+)$'
+    local ipv4_re='^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$'
+    local ipv6_re='^[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(/[0-9]{1,3})?$'
+    local host_re='^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9])?$'
+    if [[ "$value" =~ $bracket_re ]]; then
+        target="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[3]:-443}"
+    elif [[ "$value" =~ $port_re ]]; then
+        port="${BASH_REMATCH[1]}"
+        target="${value%:*}"
+    elif [[ "$value" != *:*:* && "$value" == *:* ]]; then
+        die "$origin: expected <target>[:<port>], got '$value'"
+    fi
+    if [[ ! "$target" =~ $ipv4_re && ! "$target" =~ $ipv6_re && ! "$target" =~ $host_re ]]; then
+        die "$origin: not a host name, IPv4 or IPv6 address: '$value'"
+    fi
+    if (( ${#port} > 5 || 10#$port < 1 || 10#$port > 65535 )); then
+        die "$origin: port must be 1-65535, got '$value'"
+    fi
+}
+
+# Print the allow= target of URL $1 (ANTHROPIC_BASE_URL) for allow-gateway=yes
+# in $2: host:port, [IPv6]:port; the port of the URL, else 443 (https) or 80
+# (http)
+gateway_allow() {
+    local url="$1" origin="$2" scheme host port
+    local url_re='^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#@]*@)?(\[[0-9A-Fa-f:.]+\]|[^]/?#:@[]+)(:([0-9]*))?([/?#].*)?$'
+    if [[ -z "$url" ]]; then
+        die "$origin: allow-gateway=yes needs ANTHROPIC_BASE_URL" \
+            "Set env=ANTHROPIC_BASE_URL=<url> in $SITE_DIR/site.conf or in ccd2.conf."
+    fi
+    if [[ ! "$url" =~ $url_re ]]; then
+        die "ANTHROPIC_BASE_URL is no absolute URL: '$url' (needed by allow-gateway=yes in $origin)"
+    fi
+    scheme="$(printf '%s' "${BASH_REMATCH[1]}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    host="$(printf '%s' "${BASH_REMATCH[3]}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    port="${BASH_REMATCH[5]}"
+    if [[ -z "$port" ]]; then
+        case "$scheme" in
+            https) port=443 ;;
+            http) port=80 ;;
+            *) die "ANTHROPIC_BASE_URL has no port and is neither http nor https: '$url' (needed by allow-gateway=yes in $origin)" ;;
+        esac
+    fi
+    printf '%s:%s\n' "$host" "$((10#$port))"
+}
+
+# Read firewall profile $1 into fwp_lines (normalized key=value lines) and
+# fwp_display (the text of its one optional comment block between
+# "# ccd2-firewall-display-begin" and "# ccd2-firewall-display-end", before any
+# key, printed by init-firewall.sh after it applied the profile). Other
+# comments are never passed on.
+read_firewall_profile() {
+    local file="$1" line key text n=0 in_display=false display_seen=false policy_seen=false
+    fwp_lines=()
+    fwp_display=()
+    if [[ ! -f "$file" ]]; then
+        die "config file '$file' not found"
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        if [[ $n -eq 1 ]]; then
+            line="${line#"$UTF8_BOM"}"
+        fi
+        line="$(trim "$line")"
+        if [[ "$line" == '# ccd2-firewall-display-begin' ]]; then
+            if [[ "$in_display" == true || "$display_seen" == true ]]; then
+                die "$file:$n: duplicate firewall display block"
+            fi
+            if [[ "$policy_seen" == true ]]; then
+                die "$file:$n: firewall display block must precede policy entries"
+            fi
+            in_display=true
+            display_seen=true
+            continue
+        fi
+        if [[ "$line" == '# ccd2-firewall-display-end' ]]; then
+            if [[ "$in_display" != true ]]; then
+                die "$file:$n: firewall display block ends without a begin marker"
+            fi
+            in_display=false
+            continue
+        fi
+        if [[ "$in_display" == true ]]; then
+            if [[ "$line" != \#* ]]; then
+                die "$file:$n: firewall display block accepts only comment lines"
+            fi
+            text="${line#\#}"
+            text="${text# }"
+            if printf '%s' "$text" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+                die "$file:$n: firewall display text contains a control character"
+            fi
+            fwp_display+=("$text")
+            continue
+        fi
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+        if [[ "$line" != *=* ]]; then
+            die "$file:$n: expected key=value, got '$line'"
+        fi
+        key="$(trim "${line%%=*}")"
+        if [[ " $FIREWALL_KEYS " != *" $key "* ]]; then
+            die "$file:$n: unknown key '$key'" "Allowed keys: $FIREWALL_KEYS"
+        fi
+        fwp_lines+=("$key=$(trim "${line#*=}")")
+        policy_seen=true
+    done < "$file"
+    if [[ "$in_display" == true ]]; then
+        die "$file: firewall display block has no end marker"
+    fi
+}
+
+# Work out the firewall policy of this run: --firewall $1, else firewall= of
+# the project's ccd2.conf (lines $3, file $4), else of the site settings
+# (lines $2); $5 = the effective ANTHROPIC_BASE_URL. --firewall off keeps the
+# profile ccd2.conf or the site names, but only for a manual
+# `sudo init-firewall.sh`; firewall=off (or nothing selected) means an empty
+# policy, which init-firewall.sh applies as deny by default (resolver DNS, no
+# TCP destination). Sets
+#   fw_name, fw_file, fw_desc   the profile ("" = none), its file, description
+#   fw_auto                     true: applied by the kit's start hook
+#   fw_lines, fw_display        the resolved policy lines, the display text
+resolve_firewall() {
+    local flag="$1" site_lines="$2" home_lines="$3" home_conf="$4" base_url="$5"
+    local origin="" site_name home_name line key value src src_origin
+    fw_name=""
+    fw_file=""
+    fw_desc="deny by default"
+    fw_auto=true
+    fw_lines=()
+    fw_display=()
+    site_name="$(conf_value "$site_lines" firewall)"
+    home_name="$(conf_value "$home_lines" firewall)"
+    if [[ "$flag" == off ]]; then
+        fw_auto=false
+        if [[ -n "$home_name" ]]; then
+            fw_name="$home_name"
+            origin="$home_conf"
+        elif [[ -n "$site_name" ]]; then
+            fw_name="$site_name"
+            origin="$SITE_DIR/site.conf"
+        fi
+    elif [[ -n "$flag" ]]; then
+        fw_name="$flag"
+        origin="--firewall"
+    elif [[ -n "$home_name" ]]; then
+        fw_name="$home_name"
+        origin="$home_conf"
+    elif [[ -n "$site_name" ]]; then
+        fw_name="$site_name"
+        origin="$SITE_DIR/site.conf"
+    fi
+    # firewall=off chooses the empty deny-by-default manual policy. Unlike the
+    # --firewall off flag, it does not keep a lower setting.
+    if [[ "$fw_name" == off ]]; then
+        fw_name=""
+    fi
+    if [[ -z "$fw_name" ]]; then
+        fw_auto=false
+        # Of the site it is a default, which a project with firewall=off ignores
+        if [[ $'\n'"$home_lines" == *$'\n'firewall-allow=* ]]; then
+            die "$home_conf: firewall-allow needs a firewall profile, but none is selected" \
+                "Set firewall=<name> there or in $SITE_DIR/site.conf, or use --firewall <name>;" \
+                "or remove firewall-allow=."
+        fi
+        return 0
+    fi
+
+    fw_file="$(firewall_file "$fw_name" "$origin")" || exit 1
+    read_firewall_profile "$fw_file"
+    fw_display=(${fwp_display[@]+"${fwp_display[@]}"})
+    fw_desc=""
+    for line in ${fwp_lines[@]+"${fwp_lines[@]}"}; do
+        if [[ "$line" == description=* ]]; then
+            fw_desc="${line#description=}"
+        fi
+    done
+    fw_desc="${fw_desc:-$fw_name}"
+    fw_lines=("description=$fw_desc")
+    for line in ${fwp_lines[@]+"${fwp_lines[@]}"}; do
+        key="${line%%=*}"
+        value="${line#*=}"
+        case "$key" in
+            allow)
+                check_firewall_allow "$value" "$fw_file"
+                fw_lines+=("$line")
+                ;;
+            allow-gateway)
+                if [[ "$value" != yes && "$value" != no ]]; then
+                    die "$fw_file: allow-gateway expects yes or no, got '$value'"
+                fi
+                if [[ "$value" == yes ]]; then
+                    value="$(gateway_allow "$base_url" "$fw_file")" || exit 1
+                    fw_lines+=("allow=$value")
+                fi
+                ;;
+            allow-github-meta)
+                if [[ "$value" != yes && "$value" != no ]]; then
+                    die "$fw_file: allow-github-meta expects yes or no, got '$value'"
+                fi
+                fw_lines+=("$line")
+                ;;
+            dns)
+                if [[ "$value" != resolver && "$value" != any ]]; then
+                    die "$fw_file: dns expects resolver or any, got '$value'"
+                fi
+                fw_lines+=("$line")
+                ;;
+        esac
+    done
+    for src in site home; do
+        if [[ "$src" == site ]]; then
+            src_origin="$SITE_DIR/site.conf"
+            value="$site_lines"
+        else
+            src_origin="$home_conf"
+            value="$home_lines"
+        fi
+        while IFS= read -r line; do
+            if [[ "${line%%=*}" == firewall-allow ]]; then
+                check_firewall_allow "${line#*=}" "$src_origin: firewall-allow"
+                fw_lines+=("allow=${line#*=}")
+            fi
+        done <<< "$value"
+    done
+}
+
+# Print the resolved firewall policy file for container $1 (resolve_firewall):
+# empty for the deny-by-default policy
+firewall_policy_text() {
+    local l
+    if [[ -z "$fw_name" ]]; then
+        return 0
+    fi
+    printf '# Firewall policy %s of %s, written by ccd from %s\n' "'$fw_name'" "$1" "$fw_file"
+    if [[ ${#fw_display[@]} -gt 0 ]]; then
+        echo '# ccd2-firewall-display-begin'
+        for l in "${fw_display[@]}"; do
+            printf '# %s\n' "$l"
+        done
+        echo '# ccd2-firewall-display-end'
+    fi
+    printf '%s\n' "${fw_lines[@]}"
+}
+
+# Print the directory for the resolved firewall files of running containers:
+# below $HOME, which the podman machine of macOS shares (TMPDIR may not be)
+firewall_run_dir() {
+    printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/ccd2/firewall"
+}
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+
+# Append the podman run options of the merged config (features, volumes, env)
+# to the global array run_args. $1 = project name (ccd2-<name>), $2 = uv
+# cache dir ("" unless the uv feature is on), $3 = project dir in the
+# container (/workspace/<dir>).
+#   uv:         host uv cache at /home/node/.cache/uv, symlinked into venvs
+#   venv:       per-project volume over <project dir>/.venv (Linux binaries, fast)
+#   playwright: shared browser volume at /ms-playwright (docs/adr/0005)
+#   firewall:   NET_ADMIN/NET_RAW for init-firewall.sh
+#   podman:     for podman inside the container (docs/adr/0018): nothing in /proc
+#               and /sys masked, else the kernel refuses to mount them for inner
+#               containers; /dev/net/tun for their network (pasta)
+#   claude:     host ~/.claude, shared Claude Code install (docs/adr/0003)
+feature_args() {
+    local project_name="$1" uv_cache="$2" ctr_dir="$3" v
+    if has_feature uv; then
+        run_args+=(-e UV_LINK_MODE=symlink -v "$uv_cache:/home/node/.cache/uv")
+    fi
+    if has_feature venv; then
+        run_args+=(-v "${project_name}-venv:${ctr_dir}/.venv")
+    fi
+    if has_feature playwright; then
+        run_args+=(-v ccd2-playwright:/ms-playwright)
+    fi
+    if has_feature firewall; then
+        run_args+=(--cap-add NET_ADMIN --cap-add NET_RAW)
+    fi
+    if has_feature podman; then
+        run_args+=(--security-opt unmask=ALL --device /dev/net/tun)
+    fi
+    if has_feature claude; then
+        run_args+=(-e CLAUDE_CONFIG_DIR=/home/node/.claude \
+            -v "$HOME/.claude:/home/node/.claude" \
+            -v ccd2-claude-install:/home/node/.local/share/claude \
+            -v ccd2-claude-state:/home/node/.local/state/claude)
+    fi
+    for v in ${cfg_volumes[@]+"${cfg_volumes[@]}"}; do
+        run_args+=(-v "${v//\{project\}/$project_name}")
+    done
+    for v in ${cfg_envs[@]+"${cfg_envs[@]}"}; do
+        run_args+=(-e "$v")
+    done
+}
+
+# $1 = project home, $2 = project dir name, $3 = profile, $4 = image,
+# $5 = rebuild note, $6 = uv cache dir to show ("" = no uv feature), $7 = port range
+# ("" = none), $8 = true for the details (image, caches, shared volumes),
+# $9 = extra CA file ("" = none), rest = mount lines (mount_args). Feature and banner=
+# lines come from the merged config, firewall lines from resolve_firewall; the profile's
+# description goes below its name, as in `ccd profiles`.
+print_banner() {
+    local home="$1" dir="$2" profile="$3" image="$4" rebuild_msg="$5" uv_cache="$6" ports="$7"
+    local verbose="$8" extra_ca="$9" ref desc
+    shift 9
+
+    desc="$(conf_value "$(conf_of profile "$profile")" description)"
+    cat <<EOF
+Starting ccd podman container.
+Project home     : ${home}
+Project dir      : ${home}/${dir} (at /workspace/${dir})
+Profile          : ${profile}
+EOF
+    if [[ -n "$desc" ]]; then
+        wrap_text 19 "                   " "$desc"
+    fi
+    if [[ "$verbose" == true ]]; then
+        echo "ccd2 version     : $(ccd2_version "$INSTALLED_DIR")"
+        echo "Image            : ${image} ${rebuild_msg}"
+        if [[ -n "$uv_cache" ]]; then
+            echo "UV cache         : ${uv_cache}"
+        fi
+    fi
+    # Always shown when used: the container trusts more than the public CAs
+    if [[ -n "$extra_ca" ]]; then
+        echo "Extra CA         : ${extra_ca}"
+    elif [[ "$verbose" == true ]]; then
+        echo "Extra CA         : none (${EXTRA_CA_FILE} in the cache root)"
+    fi
+    if [[ "$ports" == *:lan ]]; then
+        echo "Ports            : ${ports%:lan} (open to your network)"
+    elif [[ -n "$ports" ]]; then
+        echo "Ports            : ${ports} (only from this computer)"
+    elif [[ "$verbose" == true ]]; then
+        echo "Ports            : none (use --ports to forward)"
+    fi
+    if [[ "$verbose" == true ]]; then
+        echo "Persistent       : /persistent (volume ccd2-persistent, shared by all containers)"
+        if has_feature playwright; then
+            echo "Playwright       : /ms-playwright (volume ccd2-playwright, shared by all containers)"
+        fi
+    fi
+    for ref in ${1+"$@"}; do
+        echo "Mount            : ${ref}"
+    done
+    # banner= of kits and profiles, in build order
+    for ref in ${cfg_banners[@]+"${cfg_banners[@]}"}; do
+        wrap_text 19 "$(printf '%-17s: ' "${ref%%:*}")" "$(trim "${ref#*:}")"
+    done
+    # Always shown with the firewall kit: what is selected, and whether it is on
+    if has_feature firewall; then
+        if [[ "$fw_auto" == true ]]; then
+            wrap_text 19 "Firewall         : " "$fw_name - $fw_desc"
+        else
+            if [[ -n "$fw_name" ]]; then
+                wrap_text 19 "Firewall         : " "off (manual profile: $fw_name - $fw_desc)"
+                echo "Firewall reminder: sudo /usr/local/bin/init-firewall.sh"
+            else
+                # No reminder: the deny-by-default policy would block Claude Code too
+                echo "Firewall         : off - network open, no profile selected"
+                echo "Firewall hint    : firewall=<name> in site/site.conf or ccd2.conf"
+            fi
+        fi
+        if [[ "$verbose" == true ]]; then
+            if [[ -n "$fw_file" ]]; then
+                echo "Firewall profile : $fw_file"
+            fi
+            for ref in ${fw_lines[@]+"${fw_lines[@]}"}; do
+                if [[ "$ref" != description=* ]]; then
+                    echo "                   $ref"
+                fi
+            done
+        fi
+    fi
+    echo
+    if [[ -n "$ports" ]]; then
+        cat <<EOF
+Servers inside the container must bind to 0.0.0.0 (not 127.0.0.1)
+to be reachable from the host on the forwarded ports.
+
+EOF
+    fi
+}
+
+# Run the interactive container.
+# $1 = image, $2 = project name (ccd2-<name>), $3 = host project dir,
+# $4 = its path in the container (/workspace/<dir>, also the working dir and
+# CCD2_PROJECT_DIR), $5 = command (whitespace-split, from cmd=), $6 = profile
+# (CCD2_PROFILE, e.g. for the playwright kit's `ccd fetch --profile` hint),
+# rest = more podman run args
+#
+# --userns=keep-id:uid=1000,gid=1000 maps the host user to the container's `node`
+#   (uid 1000), so bind mounts stay writable and files created in the project
+#   belong to the host user. Any manual podman command touching the ccd volumes
+#   must use the same mapping, or file owners won't match (docs/adr/0006).
+# --security-opt label=disable: no SELinux relabelling of the bind mounts
+#   (Fedora hosts, Fedora CoreOS in podman machine); a no-op elsewhere.
+# --cap-add AUDIT_WRITE (in docker's default set, not in podman's) for sudo.
+# --name: $$ keeps several sessions on the same project apart.
+run_container() {
+    local image="$1" project_name="$2" abs_path="$3" ctr_dir="$4" cmd="$5" profile="$6"
+    shift 6
+    local cmd_words=()
+    read -r -a cmd_words <<< "$cmd"
+    if [[ ${#cmd_words[@]} -eq 0 ]]; then
+        cmd_words=(/bin/bash)
+    fi
+    local tty=-it
+    # -t needs a terminal: without one (a pipe, a script), podman cannot
+    # allocate a TTY, so only keep stdin open
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        tty=-i
+    fi
+
+    podman run --rm ${1+"$@"} "$tty" \
+        --name "${project_name}-$$" \
+        --userns=keep-id:uid=1000,gid=1000 \
+        --security-opt label=disable \
+        --cap-add AUDIT_WRITE \
+        -e CONTAINER_NAME="$project_name" \
+        -e CCD2_PROJECT_DIR="$ctr_dir" \
+        -e CCD2_PROFILE="$profile" \
+        -v "${abs_path}:${ctr_dir}" \
+        -v "${project_name}-commandhistory:/commandhistory" \
+        -v ccd2-persistent:/persistent \
+        -w "$ctr_dir" \
+        "$image" "${cmd_words[@]}"
+}
+
+# ---------------------------------------------------------------------------
+# Fetch runs: a kit's download step (docs/adr/0015)
+# ---------------------------------------------------------------------------
+
+# True (0) if the steps of the last expand_steps include kit $1
+steps_have_kit() {
+    local i
+    for ((i = 0; i < ${#step_kinds[@]}; i++)); do
+        if [[ "${step_kinds[$i]}" == kit && "${step_names[$i]}" == "$1" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Print the valid profiles whose chain has kit $1, space-separated
+profiles_with_kit() {
+    local p chain found=""
+    for p in $(list_profile_names); do
+        if chain="$( (profile_chain "$p") 2>/dev/null)" \
+            && ( expand_steps "$chain" && steps_have_kit "$1" ) 2>/dev/null; then
+            found="${found:+$found }$p"
+        fi
+    done
+    printf '%s\n' "$found"
+}
+
+# Print the profile `ccd fetch` uses for kit $1: $2 (--profile) if given, else
+# the default profile; die unless its chain has the kit
+fetch_profile() {
+    local kit="$1" profile="$2" chain with
+    if [[ -z "$profile" ]]; then
+        profile="$(default_profile)" || exit 1
+    fi
+    chain="$(profile_chain "$profile")" || exit 1
+    expand_steps "$chain"
+    if ! steps_have_kit "$kit"; then
+        with="$(profiles_with_kit "$kit")"
+        if [[ -z "$2" ]]; then
+            die "the default profile '$profile' has no kit '$kit'; choose a profile with --profile" \
+                "Profiles with it: ${with:-(none)}"
+        fi
+        die "profile '$profile' has no kit '$kit'" "Profiles with it: ${with:-(none)}"
+    fi
+    printf '%s\n' "$profile"
+}
+
+# Append the podman run options of a fetch run of the kit with normalized
+# kit.conf lines $1 to run_args: the shared volumes of its features (playwright,
+# uv), its own volume= lines without {project} (there is no project) and its
+# env= lines. The other features belong to a project or an agent session.
+fetch_kit_args() {
+    local lines="$1" f v uv_cache
+    for f in $(conf_list "$lines" features); do
+        case "$f" in
+            playwright)
+                run_args+=(-v ccd2-playwright:/ms-playwright)
+                ;;
+            uv)
+                uv_cache="$(resolve_cache uv "" "${opt_cache:-}" "${CCD2_CACHE_UV:-}" "${CCD2_CACHE:-}")" || exit 1
+                run_args+=(-e UV_LINK_MODE=symlink -v "$uv_cache:/home/node/.cache/uv")
+                ;;
+        esac
+    done
+    for v in $(conf_list "$lines" volume); do
+        if [[ "$v" != *"{project}"* ]]; then
+            run_args+=(-v "$v")
+        fi
+    done
+    while IFS= read -r v; do
+        if [[ "${v%%=*}" == env ]]; then
+            run_args+=(-e "${v#env=}")
+        fi
+    done <<< "$lines"
+}
+
+# `ccd fetch`: run the fetch= command of kit $1 with arguments $4... in a
+# throwaway container of the profile $2 ("" = default), which is built first if
+# needed; $3 = verbose. The container gets an open network, but no project, no
+# ~/.claude, no firewall files and no added capabilities; --entrypoint skips
+# the contract's entrypoint, so no start hooks run (the firewall's would lock
+# the network down, the claude kit's would install Claude Code). Extra CA
+# certificates are mounted as for builds, for ccd2-with-ca. Exits with the
+# command's status.
+fetch_kit() {
+    local kit="$1" profile="$2" verbose="$3" kit_lines fetch_cmd site_lines line extra_ca labels
+    shift 3
+    require_named kit "$kit"
+    kit_lines="$(conf_of kit "$kit")" || exit 1
+    apply_conf "$kit_lines" "$KITS_DIR/$kit/kit.conf"
+    fetch_cmd="$(conf_value "$kit_lines" fetch)"
+    if [[ -z "$fetch_cmd" ]]; then
+        local k with=""
+        for k in $(list_names kit); do
+            if [[ -n "$(conf_value "$(conf_of kit "$k" 2>/dev/null)" fetch)" ]]; then
+                with="${with:+$with }$k"
+            fi
+        done
+        die "kit '$kit' has no fetch command (fetch= in its kit.conf)" "Kits with one: ${with:-(none)}"
+    fi
+    profile="$(fetch_profile "$kit" "$profile")" || exit 1
+    expand_steps "$(profile_chain "$profile")"
+
+    run_args=()
+    # Site env= first (e.g. proxy variables), then the kit's (the last -e wins)
+    site_lines="$(read_site)"
+    while IFS= read -r line; do
+        if [[ "${line%%=*}" == env ]]; then
+            if [[ ! "${line#env=}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+                die "$SITE_DIR/site.conf: env expects KEY=value, got '${line#env=}'"
+            fi
+            run_args+=(-e "${line#env=}")
+        fi
+    done <<< "$site_lines"
+    fetch_kit_args "$kit_lines"
+    extra_ca="$(extra_ca_file "${opt_cache:-}" "${CCD2_CACHE:-}")" || exit 1
+    if [[ -n "$extra_ca" ]]; then
+        run_args+=(-v "$(dirname "$extra_ca"):${BUILD_CA_DIR}:ro")
+    fi
+
+    require_podman "$verbose"
+    plan_builds "$opt_rebuild"
+    build_planned "$profile" "$opt_rebuild" "$verbose"
+    labels=" $(image_label_names "$run_image") " || exit 1
+    if [[ "$labels" != *" ${PROVIDES_LABEL}${kit} "* ]]; then
+        die "the image of profile '$profile' ($run_image) lacks label ${PROVIDES_LABEL}${kit}" \
+            "Rebuild it: ccd build --rebuild $profile"
+    fi
+
+    printf '%-17s: %s\n' "Fetch" "kit $kit ($fetch_cmd${1+ $*})" \
+        "Profile" "$profile" \
+        "Network" "open - no firewall, no project, no ~/.claude, no agent"
+    if [[ "$verbose" == true ]]; then
+        printf '%-17s: %s\n' "Image" "$run_image"
+        local i
+        for ((i = 0; i + 1 < ${#run_args[@]}; i++)); do
+            if [[ "${run_args[$i]}" == -v ]]; then
+                printf '%-17s: %s\n' "Mount" "${run_args[$((i + 1))]}"
+            fi
+        done
+    fi
+    if [[ -n "$extra_ca" ]]; then
+        printf '%-17s: %s\n' "Extra CA" "$extra_ca"
+    fi
+
+    local tty=-it
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        tty=-i
+    fi
+    podman run --rm ${run_args[@]+"${run_args[@]}"} "$tty" \
+        --name "ccd2-fetch-${kit}-$$" \
+        --userns=keep-id:uid=1000,gid=1000 \
+        --security-opt label=disable \
+        --entrypoint "$fetch_cmd" \
+        "$run_image" ${1+"$@"}
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+# Print true if --verbose or CCD2_VERBOSE=1|true asks for full build output
+want_verbose() {
+    case "${CCD2_VERBOSE:-}" in
+        1|true) echo true ;;
+        *) echo "$opt_verbose" ;;
+    esac
+}
+
+main() {
+    check_platform
+    parse_args ${1+"$@"}
+
+    local verbose
+    verbose="$(want_verbose)"
+    case "$opt_command" in
+        profiles)
+            if [[ "$opt_details" == true ]]; then
+                print_profile_details
+            else
+                print_profiles
+            fi
+            return 0
+            ;;
+        init)
+            local init_profile="$opt_profile"
+            if [[ -z "$init_profile" ]]; then
+                init_profile="$(default_profile)" || exit 1
+            fi
+            init_home "$opt_project" "$init_profile" "$opt_dir"
+            if [[ -z "$opt_profile" ]]; then
+                echo "Other profiles (Python, web, ...): see ccd profiles, then ccd --profile <name> $opt_project"
+            fi
+            return 0
+            ;;
+        build)
+            local names="$opt_build_profiles"
+            if [[ "$opt_all" == true ]]; then
+                names="$(list_profile_names | tr '\n' ' ')"
+            fi
+            # shellcheck disable=SC2086  # profile names: [a-z0-9_-], split on purpose
+            build_profiles "$opt_rebuild" "$verbose" $names
+            return 0
+            ;;
+        prune)
+            prune_images "$opt_dry_run"
+            return 0
+            ;;
+        fetch)
+            reset_conf
+            fetch_kit "$opt_fetch_kit" "$opt_profile" "$verbose" ${opt_fetch_args[@]+"${opt_fetch_args[@]}"}
+            return
+            ;;
+    esac
+
+    local home home_conf home_lines
+    home="$(resolve_home "$opt_project")"
+    home_conf="$home/$HOME_CONF"
+    home_lines="$(conf_read "$home_conf" "$HOME_KEYS")"
+
+    # --profile > ccd2.conf > site > DEFAULT_PROFILE
+    local saved_profile profile chain
+    saved_profile="$(conf_value "$home_lines" profile)"
+    profile="${opt_profile:-$saved_profile}"
+    if [[ -z "$profile" ]]; then
+        profile="$(default_profile)" || exit 1
+    fi
+    chain="$(profile_chain "$profile")"
+    expand_steps "$chain"
+    reset_conf
+    load_profile_chain "$chain"
+    apply_conf "$home_lines" "$home_conf" "$home"
+
+    if [[ "$opt_update_claude" == true ]] && ! has_feature claude; then
+        die "--update-claude needs the claude feature, which profile '$profile' does not have" \
+            "Use a profile with the claude kit (see: ccd profiles --details)."
+    fi
+
+    # Site settings (shared with ccd.ps1): env= for every container, before
+    # the profile's and project's env= (the last -e wins), and a firewall default
+    local site_lines line site_envs=() base_url=""
+    site_lines="$(read_site)"
+    while IFS= read -r line; do
+        if [[ "${line%%=*}" == env ]]; then
+            if [[ ! "${line#env=}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+                die "$SITE_DIR/site.conf: env expects KEY=value, got '${line#env=}'"
+            fi
+            site_envs+=("${line#env=}")
+        fi
+    done <<< "$site_lines"
+    cfg_envs=(${site_envs[@]+"${site_envs[@]}"} ${cfg_envs[@]+"${cfg_envs[@]}"})
+    base_url="$(env_value ANTHROPIC_BASE_URL ${cfg_envs[@]+"${cfg_envs[@]}"})"
+
+    # Firewall policy (docs/adr/0014): every container with the firewall kit
+    # gets a resolved file, also with --firewall off or without a profile;
+    # fw_auto alone decides whether the kit's start hook applies it
+    resolve_firewall "$opt_firewall" "$site_lines" "$home_lines" "$home_conf" "$base_url"
+    if [[ "$fw_auto" == true ]] && ! has_feature firewall; then
+        die "firewall profile '$fw_name' needs the firewall kit, which profile '$profile' does not have" \
+            "Use a profile with it (see: ccd profiles --details), or --firewall off."
+    fi
+
+    require_podman "$verbose"
+
+    # Remember an explicitly chosen profile for the next run
+    if [[ -n "$opt_profile" && "$opt_profile" != "$saved_profile" ]]; then
+        set_conf_profile "$home_conf" "$opt_profile"
+    fi
+
+    local project_name project_dir ctr_dir
+    project_dir="$(project_dir_name "$home")"
+    project_name="ccd2-$(sanitize_name "${cfg_name:-$project_dir}")"
+    ctr_dir="/workspace/${project_dir}"
+
+    # Optional `podman run` args, collected as an array so paths with spaces
+    # stay one argument
+    local uv_cache="" uv_cache_note="" ports="" ports_spec spec
+    local extra_ca
+    extra_ca="$(extra_ca_file "$opt_cache" "${CCD2_CACHE:-}")"
+    run_args=()
+    # Before feature_args, whose env= then wins (the last -e wins)
+    extra_ca_args "$extra_ca"
+    if has_feature uv; then
+        uv_cache="$(resolve_cache uv "$opt_cache_uv" "$opt_cache" \
+            "${CCD2_CACHE_UV:-}" "${CCD2_CACHE:-}")"
+        if [[ -z "$opt_cache_uv$opt_cache${CCD2_CACHE_UV:-}${CCD2_CACHE:-}" ]]; then
+            uv_cache_note=" (default)"
+        fi
+    fi
+    feature_args "$project_name" "$uv_cache" "$ctr_dir"
+
+    for spec in ${opt_mounts[@]+"${opt_mounts[@]}"}; do
+        split_mount_spec "$spec" "--mount"
+        cfg_mounts+=("$mount_path:$mount_mode")
+    done
+    mount_args "$project_dir" "$home"
+
+    ports_spec="${opt_ports:-$cfg_ports}"
+    if [[ -n "$ports_spec" ]]; then
+        ports="$(parse_ports "$ports_spec")"
+        port_args "$ports"
+    fi
+
+    if has_feature claude; then
+        local claude_cache
+        require_claude_config
+        # Releases for the claude kit's start hook, which installs a newer one
+        claude_cache="$(cache_dir_if_there "$CLAUDE_CACHE" "$opt_cache" "${CCD2_CACHE:-}")"
+        if [[ -n "$claude_cache" ]]; then
+            run_args+=(-v "$claude_cache:$CLAUDE_CACHE_MOUNT:ro")
+        fi
+    fi
+
+    # Asked for before the build, which can take minutes
+    api_token=""
+    if has_feature claude; then
+        get_api_token "$base_url" "$(conf_value "$site_lines" token-env)" ${cfg_envs[@]+"${cfg_envs[@]}"}
+        if [[ -n "$api_token" && -n "$base_url" && "$opt_no_key_check" == false \
+            && "${CCD2_SKIP_KEY_CHECK:-}" != 1 ]]; then
+            check_api_token "$base_url" "$api_token"
+        fi
+    fi
+
+    # Claude Code lives in the shared ccd2-claude-install volume, not in the image;
+    # --update-claude just asks the kit's start hook to run `claude update` (docs/adr/0003).
+    if [[ "$opt_update_claude" == true ]]; then
+        run_args+=(-e CCD2_UPDATE_CLAUDE=1)
+    fi
+
+    # The resolved firewall policy, and the marker that applies it at start:
+    # files of this container only, read-only in it, removed when ccd exits
+    if has_feature firewall; then
+        local fw_dir fw_run_file fw_auto_file=""
+        fw_dir="$(firewall_run_dir)"
+        mkdir -p "$fw_dir" || die "cannot create '$fw_dir'"
+        fw_run_file="$fw_dir/${project_name}-$$.conf"
+        if [[ "$fw_auto" == true ]]; then
+            fw_auto_file="$fw_dir/${project_name}-$$.auto"
+        fi
+        # shellcheck disable=SC2064  # the paths are fixed now, main's locals are gone at exit
+        trap "rm -f -- $(printf '%q ' "$fw_run_file" ${fw_auto_file:+"$fw_auto_file"})" EXIT
+        firewall_policy_text "${project_name}-$$" > "$fw_run_file" || die "cannot write '$fw_run_file'"
+        run_args+=(-v "$fw_run_file:${FIREWALL_MOUNT}:ro")
+        if [[ -n "$fw_auto_file" ]]; then
+            : > "$fw_auto_file" || die "cannot write '$fw_auto_file'"
+            run_args+=(-v "$fw_auto_file:${FIREWALL_AUTO_MOUNT}:ro")
+        fi
+    fi
+
+    plan_builds "$opt_rebuild"
+    local rebuild_msg="" i rebuild_names=""
+    for i in ${build_steps[@]+"${build_steps[@]}"}; do
+        rebuild_names="${rebuild_names:+$rebuild_names, }${step_kinds[$i]} ${step_names[$i]}"
+    done
+    if [[ "$opt_rebuild" == true ]]; then
+        rebuild_msg="(full rebuild - no cache)"
+    elif [[ -n "$rebuild_names" ]]; then
+        rebuild_msg="(rebuilding ${rebuild_names} - source files changed)"
+    fi
+
+    print_banner "$home" "$project_dir" "$profile" "$(profile_image "$profile")" "$rebuild_msg" \
+        "$uv_cache$uv_cache_note" "$ports" "$verbose" "$extra_ca" ${mount_lines[@]+"${mount_lines[@]}"}
+    check_memory "$profile"
+
+    build_planned "$profile" "$opt_rebuild" "$verbose"
+
+    # Only mount ~/.gitconfig if it exists (podman refuses missing bind sources)
+    if [[ -f "$HOME/.gitconfig" ]]; then
+        run_args+=(-v "$HOME/.gitconfig:/home/node/.gitconfig:ro")
+    fi
+
+    check_requires "$run_image" "$profile"
+
+    # By name only: podman takes the value from its environment. Exported this
+    # late, so that no other command gets it
+    if [[ -n "$api_token" ]]; then
+        run_args+=(-e "$TOKEN_VAR")
+        export "$TOKEN_VAR=$api_token"
+    fi
+
+    run_container "$run_image" "$project_name" "$home/$project_dir" "$ctr_dir" "$cfg_cmd" \
+        "$profile" ${run_args[@]+"${run_args[@]}"}
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main ${1+"$@"}
+    # bash reads a script piece by piece and would go on reading after `fi`, at
+    # the old offset of a file that may have been edited while the container
+    # ran. This block is parsed as a whole, so exit before that.
+    exit
+fi

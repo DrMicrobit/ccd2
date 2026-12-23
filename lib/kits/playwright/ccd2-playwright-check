@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+#
+# ccd2-playwright-check - Tell whether the browser the project's Playwright
+# needs is in the shared volume ccd2-playwright (/ms-playwright), and if not,
+# which command installs it on the host (`ccd fetch playwright <version>`).
+# The playwright kit's start hook runs it with --quiet; agents and users run it
+# after installing the project's dependencies.
+#
+# Usage: ccd2-playwright-check [--quiet] [<project dir>]
+#   <project dir>  default: CCD2_PROJECT_DIR (set by ccd), else the current dir
+#   --quiet        report only what is missing
+# Exit status: 0 nothing missing, 1 a browser is missing.
+#
+# The project's Playwright installs are found where npm, pnpm and uv put them:
+#   node_modules/playwright-core/
+#   node_modules/.pnpm/playwright-core@<version>/node_modules/playwright-core/
+#   .venv/lib/python3*/site-packages/playwright/driver/package/
+# Each has a package.json (its version) and Playwright's browsers.json (the
+# browser builds of that version). Headless tests use the headless shell, which
+# `playwright install chromium` installs too; older versions without it use
+# Chromium itself. A browser counts once Playwright has marked its directory
+# INSTALLATION_COMPLETE. Without a Playwright package in the project there is
+# nothing to check against: any finished Chromium in the volume is enough. The
+# check then names the newest stable version whose headless shell is there, for
+# a new project to use: ccd2-playwright-fetch records the browser directories of
+# each version in .ccd2-versions/<version>.
+set -uo pipefail
+
+# The volume, as the image's PLAYWRIGHT_BROWSERS_PATH says (/ms-playwright)
+BROWSERS_DIR="${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright}"
+# Lines up with the labels of the ccd startup banner
+LABEL='Playwright       :'
+
+quiet=false
+case "${1:-}" in
+    -h | --help)
+        sed -n '9,12s/^# \{0,1\}//p' "$0"
+        exit 0
+        ;;
+    --quiet)
+        quiet=true
+        shift
+        ;;
+esac
+dir="${1:-${CCD2_PROJECT_DIR:-.}}"
+profile="${CCD2_PROFILE:-<profile>}"
+
+# The host command that installs the browsers of Playwright version $1
+hint() {
+    printf 'on the host: ccd fetch --profile %s playwright %s' "$profile" "$1"
+}
+
+# Print "<version> <browser dir name>" of the Playwright install in directory
+# $1; fail if it cannot be read
+install_info() {
+    # shellcheck disable=SC2016  # JavaScript, not shell
+    node -e '
+const fs = require("fs"), path = require("path");
+const d = process.argv[1];
+const version = JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")).version;
+const browsers = JSON.parse(fs.readFileSync(path.join(d, "browsers.json"), "utf8")).browsers || [];
+const find = (n) => browsers.find((b) => b.name === n);
+const shell = find("chromium-headless-shell"), chromium = find("chromium");
+const entry = shell ? "chromium_headless_shell-" + shell.revision
+    : chromium ? "chromium-" + chromium.revision : "";
+if (!version || !entry) process.exit(1);
+console.log(version + " " + entry);
+' "$1" 2> /dev/null
+}
+
+# Print the stable versions whose headless shell is in the volume, oldest
+# first, one per line
+usable_versions() {
+    local r d
+    for r in "$BROWSERS_DIR"/.ccd2-versions/*; do
+        [[ "${r##*/}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        while IFS= read -r d || [[ -n "$d" ]]; do
+            if [[ "$d" =~ ^chromium_headless_shell-[0-9A-Za-z.]+$ \
+                && -f "$BROWSERS_DIR/$d/INSTALLATION_COMPLETE" ]]; then
+                printf '%s\n' "${r##*/}"
+                break
+            fi
+        done < "$r"
+    done | sort -V
+}
+
+shopt -s nullglob
+missing=0
+seen=" "
+for d in "$dir/node_modules/playwright-core" \
+    "$dir"/node_modules/.pnpm/playwright-core@*/node_modules/playwright-core \
+    "$dir"/.venv/lib/python3*/site-packages/playwright/driver/package; do
+    [[ -f "$d/browsers.json" ]] || continue
+    if ! info="$(install_info "$d")" || [[ "$info" != *" "* ]]; then
+        echo "$LABEL cannot read the Playwright install in $d, skipped" >&2
+        continue
+    fi
+    [[ "$seen" != *" $info "* ]] || continue
+    seen="$seen$info "
+    version="${info%% *}"
+    entry="${info#* }"
+    if [[ -f "$BROWSERS_DIR/$entry/INSTALLATION_COMPLETE" ]]; then
+        $quiet || echo "$LABEL browser of Playwright $version installed ($BROWSERS_DIR/$entry)"
+    else
+        echo "$LABEL browser of Playwright $version missing in $BROWSERS_DIR; $(hint "$version")"
+        missing=1
+    fi
+done
+
+if [[ "$seen" == " " ]]; then
+    found=""
+    for f in "$BROWSERS_DIR"/chromium*-*/INSTALLATION_COMPLETE; do
+        f="${f%/INSTALLATION_COMPLETE}"
+        found="${found:+$found, }${f##*/}"
+    done
+    if [[ -n "$found" ]]; then
+        if ! $quiet; then
+            none="$LABEL no Playwright package in $dir (node_modules, .venv), nothing to check against"
+            versions="$(usable_versions)"
+            if [[ -n "$versions" ]]; then
+                echo "$none; browsers of Playwright ${versions//$'\n'/, } in $BROWSERS_DIR; for a new project use ${versions##*$'\n'}"
+            else
+                echo "$none; browsers in $BROWSERS_DIR: $found"
+            fi
+        fi
+    else
+        echo "$LABEL no browser in $BROWSERS_DIR yet; $(hint '[<version>]') (the project's Playwright version; default: the newest stable one)"
+        missing=1
+    fi
+fi
+exit "$missing"

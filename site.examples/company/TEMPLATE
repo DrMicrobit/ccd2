@@ -1,0 +1,9 @@
+# This file marks the example as a template: its values are placeholders, so
+# lib\windows\easy-install.ps1 refuses to install it. -NewSite <NAME> copies it
+# into a site package of your own, without this file, and prints the lines below.
+Fill in:
+- site.conf: env=ANTHROPIC_BASE_URL and the other env= lines of your LLM gateway; token-env= if
+  the API token is in a variable of another name; proxy= and ca-host= for prepare-offline;
+  firewall= (the default profile); profiles= (what the easy install prepares and
+  builds; the first is the default for new projects)
+- firewall/*.conf: the hosts your containers may reach (keep, rename or delete the examples)

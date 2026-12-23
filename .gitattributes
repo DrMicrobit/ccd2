@@ -1,0 +1,11 @@
+# Left out of every `git archive` (lib/make-dist.sh, GitHub's "Download ZIP"):
+# only needed to develop ccd2 (docs/maintainer/development.md, "Packaging")
+/.claude export-ignore
+/AGENTS.md export-ignore
+/docs/TODO.md export-ignore
+/.bpinit.toml export-ignore
+/.rumdl.toml export-ignore
+/.gitignore export-ignore
+/.gitattributes export-ignore
+/lib/tests export-ignore
+/lib/make-dist.sh export-ignore

@@ -1,0 +1,27 @@
+# python version
+.python-version
+
+# MacOS junk files
+.DS_Store
+
+# Various tool caches (BaCh)
+.ruff_cache
+.mypy_cache
+.rumdl_cache
+
+# Various backup files (BaCh)
+*~
+*.bak
+
+# Everything below this line is for CCD2
+
+# Site settings of ccd, ccd.ps1 and the Windows scripts (examples:
+# site.examples/): gateway URLs, firewall profiles with internal hosts
+/site/
+# Output of lib/windows/test-build-network.ps1 (run from the ccd2 directory):
+# may name internal hosts
+/ccd2-network-test.txt
+# Zips of lib/make-dist.sh (may hold site settings)
+/dist/
+# Version of a ccd2 zip: lib/make-dist.sh writes it into the zip only
+/lib/VERSION
